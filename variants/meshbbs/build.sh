@@ -11,7 +11,8 @@ TARGET=thumbv7em-none-eabihf
 (cd "$BOARD" && cargo rustc --locked --release -p glue --features medium,flash --crate-type staticlib --target $TARGET)
 mkdir -p variants/meshbbs/nrf52
 cp "$BOARD/target/$TARGET/release/libglue.a" variants/meshbbs/nrf52/
-for e in "$@"; do pio run -t create_uf2 -e "$e"; done
+# First everything, which makes the .zip for updates over Bluetooth, then the .uf2
+for e in "$@"; do pio run -e "$e" && pio run -t create_uf2 -e "$e"; done
 for e in "$@"; do
   # What is left for everything that asks for memory while running
   python3 - ".pio/build/$e/firmware.elf" "$e" <<'PY'
