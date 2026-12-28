@@ -23,34 +23,39 @@ public:
   typedef bool (*ScopeFor)(mesh::Packet* asked, TransportKey& scope);
 
 private:
-  static const uint8_t VERSION = 2;
-  static const uint8_t SAVE_MINUTES = 10, SAVE_CHANGES = 20;
-  static const uint16_t LOW_BATTERY = 3500;   // millivolts
+  static const uint8_t VERSION = 3;
   static constexpr const char* FILE_NAME = "/bbs_prefs";
 
   SharedRadio& _shared;
   FILESYSTEM* _fs = nullptr;
   ScopeFor _scope_for;
   bool _works = false;
+  bool _low = false;
   uint32_t _checked = 0, _saved = 0, _looked = 0;
   float _bw = 250;
   uint8_t _sf = 10;
 
   BbsStore _store;
 
-  // Not at once, but before anything gets lost: see BbsFiles.h
+  // Measuring takes power too, so only once a minute, and only when it matters
+  bool lowBattery() {
+    if (!_looked || millis() - _looked >= 60000) {
+      _looked = millis() | 1;
+      uint16_t mv = _board.getBattMilliVolts();
+      _low = mv > 0 && mv < prefs.low_battery;
+    }
+    return _low;
+  }
+
+  // Seldom while the battery is fine, and more often when the end may be near: see
+  // BbsFiles.h
   void saveInTime() {
     if (!_store.unsaved()) {
       _saved = millis();
       return;
     }
-    bool due = _store.unsaved() >= SAVE_CHANGES || millis() - _saved >= prefs.save_minutes * 60000u;
-    if (!due && millis() - _looked >= 10000) {
-      _looked = millis();
-      uint16_t mv = _board.getBattMilliVolts();
-      due = mv > 0 && mv < LOW_BATTERY;
-    }
-    if (due) _store.save();
+    uint32_t waited = millis() - _saved;
+    if (waited >= prefs.save_minutes * 60000u || (waited >= prefs.low_save_minutes * 60000u && lowBattery())) _store.save();
   }
 
   bool start() {
@@ -67,11 +72,15 @@ private:
     File f = _fs->open(FILE_NAME, FILE_O_READ);
     if (!f) return;
     uint8_t head[2];
-    BbsPrefs p;
-    if (f.read(head, 2) == 2 && head[0] == VERSION && f.read((uint8_t*)&p, sizeof(p)) == sizeof(p)) {
+    BbsPrefs p = prefs;
+    // Versions 1 and 2 had the names and passwords only, or saved by other rules
+    size_t least = offsetof(BbsPrefs, save_minutes);
+    if (f.read(head, 2) == 2 && head[0] >= 1 && head[0] <= VERSION) {
+      size_t size = head[0] < 3 ? least : sizeof(p);
+      if (f.read((uint8_t*)&p, size) != (int)size) p = prefs;
+      else _shared.setGuestOn(head[1] == 1);
       prefs = p;
       prefs.name[sizeof(p.name) - 1] = prefs.password[sizeof(p.password) - 1] = prefs.guest_password[sizeof(p.guest_password) - 1] = 0;
-      _shared.setGuestOn(head[1] == 1);
     }
     f.close();
   }
@@ -86,6 +95,7 @@ protected:
     f.write((uint8_t*)&prefs, sizeof(prefs));
     f.close();
   }
+  bool savesTogether() override { return BbsStore::SAVES_TOGETHER; }
   bool scopeFor(mesh::Packet* asked, TransportKey& scope) override { return _scope_for(asked, scope); }
   void radioSettings(uint32_t& bw, uint8_t& sf) override {
     bw = _bw * 1000;
@@ -115,7 +125,9 @@ public:
       while (self_id.pub_key[0] == 0x00 || self_id.pub_key[0] == 0xFF);   // reserved
       store.save("_bbs", self_id);
     }
-    prefs.save_minutes = SAVE_MINUTES;
+    prefs.save_minutes = 60;
+    prefs.low_save_minutes = 10;
+    prefs.low_battery = 3500;
     snprintf(prefs.name, sizeof(prefs.name), "MeshBBS %02X%02X", self_id.pub_key[0], self_id.pub_key[1]);
     loadPrefs();
     if (isOn() && !start()) _shared.setGuestOn(false);

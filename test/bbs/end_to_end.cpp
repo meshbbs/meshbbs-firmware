@@ -282,9 +282,13 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.logIn(owner, "other") == 3);
   CHECK(has(w.ask(owner, "H"), ".AD"));
   CHECK(w.manage(owner, "set guest.password friends") == "OK");
+#ifndef BBS_FILES
+  CHECK(w.manage(owner, "set save 30") == "This board saves everything at once" && w.manage(owner, "get save") == "This board saves everything at once");
+#endif
+  CHECK(has(w.manage(owner, "help"), "save.volts") && has(w.manage(owner, "help"), "admin page."));
 
   // The power goes, and comes back
-  w.pass(601000);
+  w.pass(3601000);
   files.powerCut();
   mesh::Identity key = board->self_id;
   int writes = files.writes;
@@ -402,7 +406,7 @@ static void fromTheMenu() {
   CHECK(board->toggle() && !board->isOn());
   CHECK(board->toggle() && password == board->prefs.password);
 
-  // A power cut only undoes the last minutes, and nothing if somebody saw it coming
+  // A power cut only undoes what came after the last save
   auto cut = [&](const char* text) {
     files.powerCut();
     BbsStore again;
@@ -413,16 +417,45 @@ static void fromTheMenu() {
   };
   CHECK(w.logIn(owner, password.c_str()) == 3);
   auto post = [&](const char* text) { CHECK(has(w.ask(owner, string("E ") + text), "Posted")); };
-  w.pass(601000);
-  post("too late");
-  CHECK(!cut("too late"));
+  const int MINUTE = 60000;
+  w.pass(61 * MINUTE);
+  CHECK(w.manage(owner, "get save") == "> after 60 min, or 10 min below 3.50 V");
+  post("no hurry");
+  w.pass(50 * MINUTE);
+  CHECK(!cut("no hurry"));
   post("in time");
-  w.pass(601000);
+  w.pass(61 * MINUTE);
   CHECK(cut("in time"));
-  post("low battery");
+  // A low battery makes it hurry, also with what has been waiting
   the_board.battery = 3400;
-  w.pass(11000);
+  post("nearly empty");
+  w.pass(8 * MINUTE);
+  CHECK(!cut("nearly empty"));
+  post("low battery");
+  w.pass(12 * MINUTE);
   CHECK(cut("low battery"));
+  the_board.battery = 3600;
+  post("waiting");
+  w.pass(30 * MINUTE);
+  the_board.battery = 3490;
+  w.pass(2 * MINUTE);
+  CHECK(cut("waiting"));
+  // All three are the owner's to choose
+  the_board.battery = 3600;
+  CHECK(w.manage(owner, "set save.volts 3,7") == "OK" && w.manage(owner, "set save.low 3") == "OK" && w.manage(owner, "set save 120") == "OK");
+  post("chosen");
+  w.pass(5 * MINUTE);
+  CHECK(cut("chosen"));
+  the_board.battery = 3710;
+  post("two hours");
+  w.pass(100 * MINUTE);
+  CHECK(!cut("two hours"));
+  for (const char* odd : {"set save", "set save ", "set save 1h", "set save 1.5", "set save 241", "set save -1", "set save 99999999999", "set save.low x", "set save.low 300",
+                          "set save.volts 37", "set save.volts 2.9", "set save.volts 3.5V", "set save.volts", "set save.volts 0"}) CHECK(w.manage(owner, odd) != "OK");
+  board.reset();
+  board.reset(new TheBoard(radio));
+  CHECK(w.logIn(owner, password.c_str()) == 3);
+  CHECK(w.manage(owner, "get save") == "> after 120 min, or 3 min below 3.70 V");
   the_board.battery = 3900;
   post("switched off");
   board->save();
@@ -430,9 +463,27 @@ static void fromTheMenu() {
   CHECK(w.manage(owner, "set save 0") == "OK");
   post("at once");
   CHECK(cut("at once"));
-  CHECK(w.manage(owner, "set save 999") != "OK" && w.manage(owner, "get save") == "> 0");
   w.pass(700000);
   CHECK(mine.sent == 0);   // all of this without a single transmission
+
+  // Settings from before there was a choice: 2 + 64 bytes, or one more
+  for (string old : {string("\1\1"), string("\2\1")}) {
+    string all = old + string(board->prefs.name, 32) + string(board->prefs.password, 16) + string(board->prefs.guest_password, 16);
+    if (old[0] == 2) all += '\12';
+    string name = board->prefs.name;
+    board.reset();
+    files.all["/bbs_prefs"] = files.safe["/bbs_prefs"] = all;
+    board.reset(new TheBoard(radio));
+    CHECK(board->isOn() && name == board->prefs.name && password == board->prefs.password);
+    CHECK(w.logIn(owner, password.c_str()) == 3);
+    CHECK(w.manage(owner, "get save") == "> after 60 min, or 10 min below 3.50 V");
+  }
+  // Half a file is no settings at all
+  string half = files.all["/bbs_prefs"].substr(0, 40);
+  board.reset();
+  files.all["/bbs_prefs"] = files.safe["/bbs_prefs"] = half;
+  board.reset(new TheBoard(radio));
+  CHECK(!board->isOn() && !board->prefs.password[0] && board->prefs.save_minutes == 60 && board->prefs.low_battery == 3500);
 }
 #else
 static void aSlowChip(World& w, Person& guest) {

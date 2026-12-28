@@ -13,6 +13,7 @@
 #include <helpers/TransportKeyStore.h>
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/UTF8Helpers.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,10 @@ struct BbsPrefs {
   char name[32];
   char password[16];        // empty: nobody can log in as admin
   char guest_password[16];  // empty: everybody may log in
-  uint8_t save_minutes;     // how long changes may wait to be saved, where that matters
+  // How long changes may wait to be saved, where that matters, and how long once
+  // the battery is below so many millivolts
+  uint8_t save_minutes, low_save_minutes;
+  uint16_t low_battery;
 };
 
 class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
@@ -486,6 +490,18 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     return s;
   }
 
+  /** \returns  "3.5" or "3,5" as 3500, and -1 for anything that isn't quite a number */
+  static int thousandths(const char* s) {
+    if (*s < '0' || *s > '9') return -1;
+    int n = 0;
+    while (*s >= '0' && *s <= '9' && n < 1000) n = n * 10 + *s++ - '0';
+    n *= 1000;
+    if (*s == '.' || *s == ',') {
+      s++;
+      for (int unit = 100; unit && *s >= '0' && *s <= '9'; unit /= 10) n += (*s++ - '0') * unit;
+    }
+    return *s ? -1 : n;
+  }
   static bool set(char* to, size_t room, const char* value, char* reply, size_t most) {
     bool fits = strlen(value) < room;
     if (fits) strcpy(to, value);
@@ -518,6 +534,8 @@ protected:
   virtual void radioSettings(uint32_t& bw, uint8_t& sf) = 0;
   /** \brief  `prefs` changed: keep them. */
   virtual void savePrefs() = 0;
+  /** \brief  Whether changes wait to be saved together, so that it matters for how long. */
+  virtual bool savesTogether() = 0;
 
 public:
   BbsPrefs prefs = {};
@@ -560,20 +578,29 @@ public:
       changed = set(prefs.name, sizeof(prefs.name), c + 9, reply, most);
     } else if (strcmp(c, "get name") == 0) {
       snprintf(reply, most, "> %s", prefs.name);
-    } else if (strncmp(c, "set save ", 9) == 0) {
-      int minutes = atoi(c + 9);
-      changed = minutes >= 0 && minutes <= 240 && c[9] >= '0' && c[9] <= '9';
-      if (changed) prefs.save_minutes = minutes;
+    } else if ((strncmp(c, "set save", 8) == 0 || strcmp(c, "get save") == 0) && !savesTogether()) {
+      snprintf(reply, most, "This board saves everything at once");
+    } else if (strncmp(c, "set save ", 9) == 0 || strncmp(c, "set save.low ", 13) == 0) {
+      bool low = c[8] == '.';
+      int minutes = thousandths(c + (low ? 13 : 9));
+      changed = minutes >= 0 && minutes <= 240000 && minutes % 1000 == 0;
+      if (changed) (low ? prefs.low_save_minutes : prefs.save_minutes) = minutes / 1000;
       snprintf(reply, most, changed ? "OK" : "Error, 0 to 240 minutes");
+    } else if (strncmp(c, "set save.volts ", 15) == 0) {
+      int mv = thousandths(c + 15);
+      changed = mv >= 3000 && mv <= 4200;
+      if (changed) prefs.low_battery = mv;
+      snprintf(reply, most, changed ? "OK" : "Error, 3.0 to 4.2 volts");
     } else if (strcmp(c, "get save") == 0) {
-      snprintf(reply, most, "> %u", prefs.save_minutes);
+      snprintf(reply, most, "> after %u min, or %u min below %u.%02u V", prefs.save_minutes, prefs.low_save_minutes,
+               prefs.low_battery / 1000, prefs.low_battery % 1000 / 10);
     } else if (strcmp(c, "advert") == 0) {
       advertise();
       snprintf(reply, most, "OK - Advert sent");
     } else if (strcmp(c, "ver") == 0) {
       snprintf(reply, most, "MeshBBS");
     } else {
-      snprintf(reply, most, "The board knows: password, set guest.password, set name, set save, advert, ver. The radio has its own admin page.");
+      snprintf(reply, most, "The board knows: password, set guest.password, set name, get save, set save, set save.low, set save.volts, advert, ver. The radio has its own admin page.");
     }
     if (changed) savePrefs();
   }

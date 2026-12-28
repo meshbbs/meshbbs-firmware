@@ -110,6 +110,7 @@ public:
   bool open(uint32_t seed) { return (_runs || (_runs = bbs_chip.begin())) && bbs_open(seed) == 1; }
   bool untidy() { return bbs_untidy(); }
   void rest() { bbs_chip.close(); }
+  static const bool SAVES_TOGETHER = false;
   // Every message goes to a fresh place, so there is no reason to wait
   uint32_t unsaved() const { return 0; }
   void save() { }

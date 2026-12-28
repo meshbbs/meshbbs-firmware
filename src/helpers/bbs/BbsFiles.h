@@ -98,6 +98,7 @@ public:
   }
   bool untidy() { return !_gave_up && bbs_log_size() > BBS_LOG_BYTES; }
   void rest() { }
+  static const bool SAVES_TOGETHER = true;
   /** \brief  How many changes a power cut would undo. */
   uint32_t unsaved() const { return bbs_unsaved; }
   void save() {
