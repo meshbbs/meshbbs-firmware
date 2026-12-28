@@ -56,7 +56,7 @@ jobs:
           echo "ours=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "theirs=$(git rev-parse upstream)" >> "$GITHUB_OUTPUT"
           git log --oneline HEAD..upstream | head -50
-          git merge --no-edit -m "Merge the newest MeshCore" upstream
+          variants/meshbbs/take-in.sh upstream
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.merge.outputs.theirs
         with:
@@ -98,8 +98,11 @@ jobs:
           git config user.name "MeshBBS sync"
           git config user.email "sync@meshbbs.org"
           git fetch -q "$MESHCORE" main
-          git merge --no-edit -m "Merge the newest MeshCore" "$THEIRS"
-          git push origin HEAD:bbs "$THEIRS:refs/heads/main"
+          variants/meshbbs/take-in.sh "$THEIRS"
+          git push origin HEAD:bbs
+          # Only a copy to compare with. GitHub refuses it when MeshCore changed
+          # its automatic builds, and then "Sync fork" on the website does it
+          git push origin "$THEIRS:refs/heads/main" || echo "::notice::main has to be synced on the website"
       # What a workflow pushes doesn't start others, so nobody would get the files
       - run: gh workflow run board.yml --ref bbs
         env:
@@ -123,7 +126,7 @@ jobs:
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if [ "$TESTED" = success ]; then
             gh issue create --title "MeshCore has changed: please merge by hand" \
-              --body "All tests passed, but the result could not be pushed. GitHub refuses that when MeshCore changed its own workflows. $run"
+              --body "All tests passed, but the result could not be pushed: $run"
           else
             gh issue create --title "MeshCore has changed, and the board no longer fits" --body "Merging, testing or building failed: $run"
           fi
