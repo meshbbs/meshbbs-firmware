@@ -1,0 +1,53 @@
+# Keeps this fork on MeshCore's newest version. `main` is MeshCore, untouched.
+# `bbs` is the same plus the board: every day it takes in what is new, if the
+# tests still pass. Otherwise an issue says so, and nothing changes.
+name: Follow MeshCore
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency: sync
+
+jobs:
+  sync:
+    if: github.repository == 'meshbbs/meshbbs-firmware'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: bbs
+          fetch-depth: 0
+      - id: merge
+        run: |
+          git config user.name "MeshBBS sync"
+          git config user.email "sync@meshbbs.org"
+          git fetch -q https://github.com/meshcore-dev/MeshCore.git main:upstream
+          if git merge-base --is-ancestor upstream HEAD; then
+            echo "Nothing new."
+          else
+            git log --oneline HEAD..upstream | head -50
+            git merge --no-edit -m "Merge the newest MeshCore" upstream
+            echo "new=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.merge.outputs.new
+        with:
+          python-version: "3.13"
+      - if: steps.merge.outputs.new
+        run: pip install platformio==6.2.0 && pio test -e native
+      - if: steps.merge.outputs.new
+        run: git push origin HEAD:bbs upstream:main
+      - if: failure()
+        run: |
+          gh issue list --state open --search "in:title \"MeshCore has changed\"" --json number --jq length | grep -qx 0 || exit 0
+          gh issue create --title "MeshCore has changed, and the board no longer fits" \
+            --body "Merging or testing failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
