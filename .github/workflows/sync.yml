@@ -1,12 +1,22 @@
 # Keeps this fork on MeshCore's newest version. `main` is MeshCore, untouched.
 # `bbs` is the same plus the board: every day it takes in what is new, if the
-# tests still pass. Otherwise an issue says so, and nothing changes.
+# tests still pass and the firmware still builds. Otherwise an issue says so, and
+# nothing changes.
+#
+# MeshCore releases from its `main`. Started by hand with `dev`, this tries the
+# next version, and only says whether the board still fits.
 name: Follow MeshCore
 
 on:
   schedule:
     - cron: "23 4 * * *"
   workflow_dispatch:
+    inputs:
+      from:
+        description: "MeshCore's branch. dev is only tried, never merged"
+        type: choice
+        options: [main, dev]
+        default: main
 
 permissions: {}
 
@@ -20,7 +30,9 @@ jobs:
   test:
     if: github.repository == 'meshbbs/meshbbs-firmware'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      FROM: ${{ inputs.from || 'main' }}
     permissions:
       contents: read
     outputs:
@@ -36,7 +48,7 @@ jobs:
         run: |
           git config user.name "MeshBBS sync"
           git config user.email "sync@meshbbs.org"
-          git fetch -q "$MESHCORE" main:upstream
+          git fetch -q "$MESHCORE" "$FROM:upstream"
           if git merge-base --is-ancestor upstream HEAD; then
             echo "Nothing new."
             exit
@@ -50,7 +62,7 @@ jobs:
         with:
           python-version: "3.13"
       - if: steps.merge.outputs.theirs
-        run: pip install platformio==6.2.0 && pio test -e native
+        run: pip install platformio==6.2.0 pyelftools==0.32 && pio test -e native
       - if: steps.merge.outputs.theirs
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,15 +72,20 @@ jobs:
           persist-credentials: false
       - if: steps.merge.outputs.theirs
         run: test/bbs/run.sh .board/board
+      - if: steps.merge.outputs.theirs
+        run: |
+          rustup toolchain install stable --profile minimal --target thumbv7em-none-eabihf
+          variants/meshbbs/build.sh .board/board
 
   # Merges exactly what was tested, and runs nothing of it
   push:
     needs: test
-    if: needs.test.outputs.theirs
+    if: needs.test.outputs.theirs && inputs.from != 'dev'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: write
     env:
       OURS: ${{ needs.test.outputs.ours }}
       THEIRS: ${{ needs.test.outputs.theirs }}
@@ -83,10 +100,15 @@ jobs:
           git fetch -q "$MESHCORE" main
           git merge --no-edit -m "Merge the newest MeshCore" "$THEIRS"
           git push origin HEAD:bbs "$THEIRS:refs/heads/main"
+      # What a workflow pushes doesn't start others, so nobody would get the files
+      - run: gh workflow run board.yml --ref bbs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
 
   tell:
     needs: [test, push]
-    if: failure()
+    if: failure() && inputs.from != 'dev'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
