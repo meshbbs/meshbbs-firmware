@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 BOARD=${1:-../meshbbs-nano/board}
 shift || true
-[ $# -gt 0 ] || set -- meshbbs_repeater_xiao_nrf52
+[ $# -gt 0 ] || set -- meshbbs_repeater_xiao_nrf52 meshbbs_repeater_sensecap_solar
 TARGET=thumbv7em-none-eabihf
 (cd "$BOARD" && cargo rustc --locked --release -p glue --features medium,flash --crate-type staticlib --target $TARGET)
 mkdir -p variants/meshbbs/nrf52
