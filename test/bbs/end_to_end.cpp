@@ -3,8 +3,9 @@
 #include <helpers/BaseChatMesh.h>
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/StaticPoolPacketManager.h>
-#include <helpers/bbs/BbsMesh.h>
-#include <helpers/bbs/SharedRadio.h>
+#include <helpers/bbs/BbsGuest.h>
+#include <helpers/bbs/BbsScope.h>
+#include <Ed25519.h>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -19,6 +20,7 @@ static int bad = 0;
 #define CHECK(x) do { if (!(x)) { bad++; std::cout << "  line " << __LINE__ << ": " #x "\n"; } } while (0)
 
 static unsigned long now_ms = 1000;
+unsigned long millis() { return now_ms; }
 struct Millis : mesh::MillisecondClock { unsigned long getMillis() override { return now_ms; } } millis_clock;
 struct Rtc : mesh::RTCClock {
   uint32_t getCurrentTime() override { return 1790000000 + now_ms / 1000; }
@@ -35,16 +37,6 @@ struct Board : mesh::MainBoard {
   void reboot() override { }
   uint8_t getStartupReason() const override { return 0; }
 } the_board;
-
-// The board's flash chip
-static std::vector<uint8_t> flash(2 << 20, 0xFF);
-extern "C" {
-uint32_t bbs_open(uint32_t seed);
-uint32_t bbs_chip_size() { return flash.size(); }
-uint32_t bbs_chip_read(uint32_t at, uint8_t* to, uint32_t n) { memcpy(to, &flash[at], n); return 1; }
-uint32_t bbs_chip_write(uint32_t at, const uint8_t* from, uint32_t n) { while (n--) flash[at++] &= *from++; return 1; }
-uint32_t bbs_chip_erase(uint32_t at) { memset(&flash[at], 0xFF, 4096); return 1; }
-}
 
 // Everybody in reach hears a packet once it is through, unless two overlapped
 struct Air;
@@ -131,6 +123,12 @@ struct Person : Parts, BaseChatMesh {
   uint32_t calcFloodTimeoutMillisFor(uint32_t air) const override { return 500 + 16 * air; }
   uint32_t calcDirectTimeoutMillisFor(uint32_t air, uint8_t len) const override { return 500 + (6 * air + 250) * ((len & 63) + 1); }
   void onSendTimeout() override { }
+  TransportKey region = {};
+  void sendFloodScoped(const ContactInfo& to, mesh::Packet* pkt, uint32_t delay) override {
+    uint16_t codes[2] = {region.calcTransportCode(pkt), 0};
+    if (region.isNull()) sendFlood(pkt, delay);
+    else sendFlood(pkt, codes, delay);
+  }
 
   mesh::Identity known;
   ContactInfo* room() { return lookupContactByPubKey(known.pub_key, PUB_KEY_SIZE); }
@@ -144,25 +142,37 @@ struct Person : Parts, BaseChatMesh {
   }
 };
 
-struct TheBoard : Parts, BbsMesh {
-  int saved = 0;
-  explicit TheBoard(mesh::Radio& r) : Parts(99), BbsMesh(the_board, r, millis_clock, rng, rtc, pool, tables) {
-    self_id = mesh::LocalIdentity(&rng);
-    strcpy(prefs.name, "Test board");
-    CHECK(bbs_open(7) == 1);
-    mesh::Mesh::begin();
+// What stays when the power goes: the files and the flash chip
+static Files files;
+static TransportKeyStore keys;
+static RegionMap regions(keys);
+static TransportKey usual_region = {};
+mesh::LocalIdentity radio_new_identity() { static Rng rng(now_ms); return mesh::LocalIdentity(&rng); }
+
+struct TheBoard : Parts, BbsGuest {
+  explicit TheBoard(SharedRadio& r) : Parts(99), BbsGuest(the_board, r, rng, rtc, [](mesh::Packet* asked, TransportKey& scope) {
+    return bbsScopeFor(regions, usual_region, asked, scope);
+  }) {
+    r.setGuestOn(false);
+    begin(&files);
   }
-  void radioSettings(uint32_t& bw, uint8_t& sf) override { bw = 62500; sf = 8; }
-  void savePrefs() override { saved++; }
+  string order(const char* c) { char r[160] = {}; command(c, r, sizeof(r)); return r; }
 };
+using BoardPtr = std::unique_ptr<TheBoard>;
 
 struct Repeater : Parts, mesh::Mesh {
   Repeater(uint32_t seed, mesh::Radio& r) : Parts(seed), mesh::Mesh(r, millis_clock, rng, rtc, pool, tables) {
     self_id = mesh::LocalIdentity(&rng);
     mesh::Mesh::begin();
   }
-  bool allowPacketForward(const mesh::Packet*) override { return true; }
+  // Only passes on what belongs to this region, if it has one
+  TransportKey region = {};
+  bool allowPacketForward(const mesh::Packet* p) override {
+    return region.isNull() || !p->isRouteFlood() || (p->hasTransportCodes() && p->transport_codes[0] == region.calcTransportCode(p));
+  }
 };
+
+static bool has(const string& all, const char* part) { return all.find(part) != string::npos; }
 
 struct World {
   Air air;
@@ -198,15 +208,18 @@ struct World {
     return p.cli.empty() ? "" : p.cli.back();
   }
 };
-static bool has(const string& all, const char* part) { return all.find(part) != string::npos; }
 
 // What people do, whoever and wherever they are
-static void aDay(World& w, TheBoard& board, Person& owner, Person& guest) {
-  // No password set: closed, also for the one everybody knows
+static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, Person& guest) {
+  // Fresh from the box: nobody there, and the chip isn't even running
+  CHECK(!board->isOn() && bbs_chip.started == 0);
+  CHECK(w.logIn(guest, "") == -1);
+  // Without a password there is no admin, also not with the one everybody knows
+  CHECK(has(board->order("on"), "OK, on"));
   CHECK(w.logIn(owner, "password") == -1);
-  char reply[160];
-  board.manage("password s3cret", reply, sizeof(reply));
-  CHECK(string(reply) == "OK" && board.saved == 1);
+  CHECK(board->order("off") == "OK, off");
+  CHECK(w.logIn(guest, "") == -1);
+  CHECK(board->order("password s3cret") == "OK, on" && board->isOn());
 
   CHECK(w.logIn(owner, "s3cret") == 3);
   CHECK(has(w.ask(owner, "hello"), "REGISTER"));
@@ -233,7 +246,7 @@ static void aDay(World& w, TheBoard& board, Person& owner, Person& guest) {
 
   // Managing it from the app, and nobody else can
   CHECK(w.manage(owner, "set name Hill board") == "OK");
-  CHECK(string(board.prefs.name) == "Hill board");
+  CHECK(string(board->prefs.name) == "Hill board");
   CHECK(w.manage(owner, "01|get name") == "01|> Hill board");
   CHECK(w.manage(guest, "password mine") == "");
   CHECK(has(w.ask(guest, ".AD"), "K rooms"));
@@ -249,6 +262,24 @@ static void aDay(World& w, TheBoard& board, Person& owner, Person& guest) {
   CHECK(w.logIn(owner, "other") == 3);
   CHECK(has(w.ask(owner, "H"), ".AD"));
   CHECK(w.manage(owner, "set guest.password friends") == "OK");
+
+  // The power goes, and comes back
+  mesh::Identity key = board->self_id;
+  int writes = files.writes;
+  board.reset();
+  board.reset(new TheBoard(radio));
+  CHECK(board->isOn() && board->self_id.matches(key) && string(board->prefs.name) == "Hill board");
+  CHECK(w.logIn(guest, "") == -1);
+  CHECK(w.logIn(guest, "friends") == 2);
+  CHECK(has(w.ask(guest, "R"), "Anybody on the hill"));
+  CHECK(w.logIn(owner, "other") == 3);
+  CHECK(has(w.ask(owner, "H"), ".AD"));
+  CHECK(board->order("off") == "OK, off");
+  board.reset();
+  board.reset(new TheBoard(radio));
+  CHECK(!board->isOn());
+  CHECK(board->order("on") == "OK, on");
+  CHECK(files.writes == writes + 2);
 }
 
 // Then it keeps quiet
@@ -259,20 +290,34 @@ static void quiet(World& w, int& sent) {
   CHECK(sent == before);
 }
 
-static void inAHandheld(bool far) {
+static void inAHandheld(bool far, bool region = false) {
   World w;
   Chip mine(w.air), theirs(w.air), middle(w.air);
   SharedRadio radio(mine, true);
-  radio.setGuestOn(true);
   Person owner(1, radio.host), guest(2, theirs);
-  TheBoard board(radio.guest);
+  BoardPtr board(new TheBoard(radio));
   Repeater repeater(3, middle);
+  TransportKey middle_region;
   if (far) { inReach(mine, middle); inReach(middle, theirs); } else inReach(mine, theirs);
-  w.all = {[&] { owner.loop(); }, [&] { board.loop(); }, [&] { guest.loop(); }};
+  w.all = {[&] { owner.loop(); }, [&] { if (board) board->loop(62.5, 8); }, [&] { guest.loop(); }};
   if (far) w.all.push_back([&] { repeater.loop(); });
-  owner.meet(board);
-  guest.meet(board);
-  aDay(w, board, owner, guest);
+  owner.meet(*board);
+  guest.meet(*board);
+  if (region) {
+    keys.getAutoKeyFor(1, "#test", middle_region);
+    guest.region = repeater.region = usual_region = middle_region;
+    regions.putRegion("test", 0)->flags = 0;
+  }
+  aDay(w, radio, board, owner, guest);
+  if (!far) {
+    // Somebody announces themselves: one check for the whole radio is enough
+    int before = signatures_checked;
+    guest.sendFlood(guest.createSelfAdvert("Gus"));
+    w.pass(5000);
+    guest.sendZeroHop(guest.createSelfAdvert("Gus"));
+    w.pass(5000);
+    CHECK(signatures_checked == before + 2);
+  }
   CHECK(guest.room()->out_path_len == (far ? 1 : 0));
   quiet(w, mine.sent);
   CHECK(mine.mistakes == 0);
@@ -282,16 +327,15 @@ static void inARepeater() {
   World w;
   Chip mast(w.air), one(w.air), two(w.air);
   SharedRadio radio(mast, false);
-  radio.setGuestOn(true);
   Repeater repeater(3, radio.host);
-  TheBoard board(radio.guest);
+  BoardPtr board(new TheBoard(radio));
   Person owner(1, one), guest(2, two);
   inReach(mast, one);
   inReach(mast, two);
-  w.all = {[&] { repeater.loop(); }, [&] { board.loop(); }, [&] { owner.loop(); }, [&] { guest.loop(); }};
-  owner.meet(board);
-  guest.meet(board);
-  aDay(w, board, owner, guest);
+  w.all = {[&] { repeater.loop(); }, [&] { if (board) board->loop(62.5, 8); }, [&] { owner.loop(); }, [&] { guest.loop(); }};
+  owner.meet(*board);
+  guest.meet(*board);
+  aDay(w, radio, board, owner, guest);
   quiet(w, mast.sent);
   CHECK(mast.mistakes == 0);
 }
@@ -300,6 +344,7 @@ int main(int argc, char** argv) {
   string what = argc > 1 ? argv[1] : "";
   if (what == "handheld") inAHandheld(false);
   else if (what == "far") inAHandheld(true);
+  else if (what == "region") inAHandheld(true, true);
   else if (what == "repeater") inARepeater();
   else return 2;
   std::cout << (bad ? "FAIL " : "ok   ") << what << "\n";

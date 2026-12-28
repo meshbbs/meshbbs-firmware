@@ -35,6 +35,9 @@
 #include <helpers/StatsFormatHelper.h>
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/RegionMap.h>
+#ifdef WITH_BBS
+  #include <helpers/bbs/BbsScope.h>
+#endif
 #include <helpers/RoutingPolicy.h>
 #include "RateLimiter.h"
 
@@ -206,6 +209,9 @@ public:
   }
 
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);
+#ifdef WITH_BBS
+  bool scopeFor(mesh::Packet* asked, TransportKey& scope) { return bbsScopeFor(region_map, default_scope, asked, scope); }
+#endif
 
   // CommonCLICallbacks
   void applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) override;

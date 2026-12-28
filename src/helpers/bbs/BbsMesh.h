@@ -9,6 +9,7 @@
 #include <Mesh.h>
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/ReplyEchoGuard.h>
+#include <helpers/TransportKeyStore.h>
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/UTF8Helpers.h>
 #include <stdio.h>
@@ -44,6 +45,8 @@ class BbsMesh : public mesh::Mesh {
     uint8_t secret[PUB_KEY_SIZE];
     uint8_t role, path_len, path[MAX_PATH_SIZE], hash_size;
     bool changed;   // the board doesn't know yet
+    bool scoped;    // reach them within this region only
+    TransportKey scope;
     uint32_t last_message, last_request, used;
   } _people[BBS_PEOPLE];
   uint8_t _count = 0, _matches[BBS_PEOPLE];
@@ -96,12 +99,30 @@ class BbsMesh : public mesh::Mesh {
     p->id = id;
     p->path_len = NO_PATH;
     p->hash_size = 1;
+    p->scoped = scopeFor(nullptr, p->scope);   // until a question says otherwise
     return p;
+  }
+
+  void flood(mesh::Packet* pkt, uint32_t delay, uint8_t hash_size, const TransportKey* scope) {
+    if (scope) {
+      uint16_t codes[2] = {scope->calcTransportCode(pkt), 0};
+      sendFlood(pkt, codes, delay, hash_size);
+    } else {
+      sendFlood(pkt, delay, hash_size);
+    }
+  }
+  void floodTo(Person& to, mesh::Packet* pkt, uint32_t delay) { flood(pkt, delay, to.hash_size, to.scoped ? &to.scope : nullptr); }
+
+  // Answers go through the same region, with the same kind of path
+  void cameFrom(Person& p, mesh::Packet* pkt) {
+    if (!pkt->isRouteFlood()) return;
+    p.hash_size = pkt->getPathHashSize();
+    p.scoped = scopeFor(pkt, p.scope);
   }
 
   void deliver(Person& to, mesh::Packet* pkt, uint32_t delay) {
     if (!pkt) return;
-    if (to.path_len == NO_PATH) floodTo(pkt, delay, to.hash_size);
+    if (to.path_len == NO_PATH) floodTo(to, pkt, delay);
     else sendDirect(pkt, to.path, to.path_len, delay);
   }
 
@@ -109,7 +130,7 @@ class BbsMesh : public mesh::Mesh {
   void answer(Person& to, mesh::Packet* asked, const uint8_t* data, size_t len) {
     if (asked->isRouteFlood()) {
       mesh::Packet* p = createPathReturn(to.id, to.secret, asked->path, asked->path_len, PAYLOAD_TYPE_RESPONSE, data, len);
-      if (p) floodTo(p, REPLY_DELAY, to.hash_size);
+      if (p) floodTo(to, p, REPLY_DELAY);
     } else {
       deliver(to, createDatagram(PAYLOAD_TYPE_RESPONSE, to.id, to.secret, data, len), REPLY_DELAY);
     }
@@ -236,6 +257,27 @@ class BbsMesh : public mesh::Mesh {
 
   // From the mesh
 
+  // Most of what is on the air is for others. The node next door already deals
+  // with it, so don't spend power on it twice, least of all on signatures.
+  mesh::DispatcherAction onRecvPacket(mesh::Packet* pkt) override {
+    bool mine = false;
+    switch (pkt->getPayloadType()) {
+      case PAYLOAD_TYPE_ACK:
+      case PAYLOAD_TYPE_MULTIPART:
+        for (uint32_t a : _acks) mine |= a != 0;
+        break;
+      case PAYLOAD_TYPE_PATH:
+      case PAYLOAD_TYPE_REQ:
+      case PAYLOAD_TYPE_TXT_MSG:
+      case PAYLOAD_TYPE_ANON_REQ:
+        mine = pkt->payload_len > 0 && self_id.isHashMatch(pkt->payload);
+        break;
+    }
+    return mine ? mesh::Mesh::onRecvPacket(pkt) : ACTION_RELEASE;
+  }
+  // Waiting for a better copy only matters to those who pass it on
+  int calcRxDelay(float, uint32_t) const override { return 0; }
+
   int searchPeersByHash(const uint8_t* hash) override {
     int n = 0;
     for (int i = 0; i < _count; i++) {
@@ -263,7 +305,7 @@ class BbsMesh : public mesh::Mesh {
     p->role = role;
     p->last_request = when;
     p->used = ++_uses;
-    p->hash_size = pkt->getPathHashSize();
+    cameFrom(*p, pkt);
     if (pkt->isRouteFlood()) p->path_len = NO_PATH;
     p->changed = true;
 
@@ -280,6 +322,7 @@ class BbsMesh : public mesh::Mesh {
 
   void onPeerDataRecv(mesh::Packet* pkt, uint8_t type, int i, const uint8_t*, uint8_t* data, size_t len) override {
     Person& p = _people[_matches[i]];
+    cameFrom(p, pkt);
     uint32_t when;
     memcpy(&when, data, 4);
     data[len] = 0;
@@ -344,8 +387,9 @@ class BbsMesh : public mesh::Mesh {
     }
   }
 
-  bool onPeerPathRecv(mesh::Packet*, int i, const uint8_t*, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override {
+  bool onPeerPathRecv(mesh::Packet* pkt, int i, const uint8_t*, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override {
     Person& p = _people[_matches[i]];
+    cameFrom(p, pkt);
     p.path_len = mesh::Packet::copyPath(p.path, path, path_len);
     if (extra_type == PAYLOAD_TYPE_ACK && extra_len >= 4) received(extra);
     return false;
@@ -401,8 +445,11 @@ class BbsMesh : public mesh::Mesh {
   }
 
 protected:
-  /** \brief  Sends to everybody. Override to stay within the host's region. */
-  virtual void floodTo(mesh::Packet* pkt, uint32_t delay, uint8_t hash_size) { sendFlood(pkt, delay, hash_size); }
+  /**
+   * \brief  The region for an answer to this packet, or for everything else if there is none.
+   * \returns  false if it should go out without one.
+  */
+  virtual bool scopeFor(mesh::Packet* asked, TransportKey& scope) = 0;
   /** \brief  Bandwidth in Hz and spreading factor, to know what a message costs. */
   virtual void radioSettings(uint32_t& bw, uint8_t& sf) = 0;
   /** \brief  `prefs` changed: keep them. */
@@ -420,7 +467,9 @@ public:
     AdvertDataBuilder b(ADV_TYPE_ROOM, prefs.name);
     uint8_t n = b.encodeTo(d);
     mesh::Packet* pkt = createAdvert(self_id, d, n);
-    if (pkt) floodTo(pkt, 0, 1);
+    TransportKey scope;
+    bool scoped = scopeFor(nullptr, scope);
+    if (pkt) flood(pkt, 0, 1, scoped ? &scope : nullptr);
   }
 
   /** \brief  What an admin can type in the app, or the owner on the radio itself. */

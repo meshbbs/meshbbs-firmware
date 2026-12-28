@@ -14,9 +14,11 @@ SimpleMeshTables tables;
 #ifdef WITH_BBS
 #include <helpers/bbs/BbsGuest.h>
 SharedRadio bbs_radio(radio_driver, false);
-BbsGuest bbs(board, bbs_radio, fast_rng, rtc_clock);
+bool bbs_scope(mesh::Packet* asked, TransportKey& scope);
+BbsGuest bbs(board, bbs_radio, fast_rng, rtc_clock, bbs_scope);
 void bbs_command(const char* command, char* reply, size_t most) { bbs.command(command, reply, most); }
 MyMesh the_mesh(board, bbs_radio.host, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
+bool bbs_scope(mesh::Packet* asked, TransportKey& scope) { return the_mesh.scopeFor(asked, scope); }
 #else
 MyMesh the_mesh(board, radio_driver, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
 #endif

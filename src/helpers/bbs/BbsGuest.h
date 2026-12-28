@@ -18,14 +18,28 @@ uint32_t bbs_alive();
 }
 
 class BbsGuest : public BbsMesh {
+public:
+  /** \brief  See BbsMesh::scopeFor(). Only the host knows its regions. */
+  typedef bool (*ScopeFor)(mesh::Packet* asked, TransportKey& scope);
+
+private:
   static const uint8_t VERSION = 1;
   static constexpr const char* FILE_NAME = "/bbs_prefs";
 
   SharedRadio& _shared;
   FILESYSTEM* _fs = nullptr;
+  ScopeFor _scope_for;
   bool _works = false;
+  uint32_t _checked = 0;
   float _bw = 250;
   uint8_t _sf = 10;
+
+  // The chip only runs, and uses power, once the board is on
+  bool start() {
+    if (!_works) _works = (_chip_runs || (_chip_runs = bbs_chip.begin())) && open();
+    return _works;
+  }
+  bool _chip_runs = false;
 
   bool open() {
     uint32_t seed;
@@ -56,14 +70,15 @@ protected:
     f.write((uint8_t*)&prefs, sizeof(prefs));
     f.close();
   }
+  bool scopeFor(mesh::Packet* asked, TransportKey& scope) override { return _scope_for(asked, scope); }
   void radioSettings(uint32_t& bw, uint8_t& sf) override {
     bw = _bw * 1000;
     sf = _sf;
   }
 
 public:
-  BbsGuest(mesh::MainBoard& board, SharedRadio& radio, mesh::RNG& rng, mesh::RTCClock& rtc)
-    : BbsMesh(board, radio.guest, *new ArduinoMillis(), rng, rtc, *new StaticPoolPacketManager(12), *new SimpleMeshTables()), _shared(radio) { }
+  BbsGuest(mesh::MainBoard& board, SharedRadio& radio, mesh::RNG& rng, mesh::RTCClock& rtc, ScopeFor scope_for)
+    : BbsMesh(board, radio.guest, *new ArduinoMillis(), rng, rtc, *new StaticPoolPacketManager(12), *new SimpleMeshTables()), _shared(radio), _scope_for(scope_for) { }
 
   void begin(FILESYSTEM* fs) {
     _fs = fs;
@@ -75,8 +90,7 @@ public:
     }
     snprintf(prefs.name, sizeof(prefs.name), "MeshBBS %02X%02X", self_id.pub_key[0], self_id.pub_key[1]);
     loadPrefs();
-    _works = bbs_chip.begin() && open();
-    if (!_works) _shared.setGuestOn(false);
+    if (isOn() && !start()) _shared.setGuestOn(false);
     mesh::Mesh::begin();
   }
 
@@ -84,7 +98,7 @@ public:
 
   /** \brief  Off means off: nothing is received, stored or sent. */
   bool turn(bool on) {
-    if (on && !_works) return false;
+    if (on && !start()) return false;
     _shared.setGuestOn(on);
     savePrefs();
     return true;
@@ -97,20 +111,25 @@ public:
     _bw = bw_khz;
     _sf = sf;
     BbsMesh::loop();
+    if (millis() - _checked < 1000 || BbsMesh::hasPendingWork()) return;
+    _checked = millis();
     // Tidying up takes a moment, and only happens once in a long while
-    if (!BbsMesh::hasPendingWork() && (bbs_untidy() || !bbs_alive()) && !open()) turn(_works = false);
+    if ((bbs_untidy() || !bbs_alive()) && !open()) turn(_works = false);
   }
 
   /** \brief  "bbs ..." on the radio's own console or admin page. */
   void command(const char* c, char* reply, size_t most) {
+    bool open_door = !prefs.password[0];
     if (strcmp(c, "on") == 0 || strcmp(c, "off") == 0) {
       bool on = c[1] == 'n';
       if (!turn(on)) snprintf(reply, most, "Error, the flash chip doesn't work");
       else snprintf(reply, most, !on ? "OK, off" : prefs.password[0] ? "OK, on" : "OK, on. To manage it from the app: bbs password <new>");
     } else if (strcmp(c, "status") == 0) {
-      snprintf(reply, most, "> %s: %s", prefs.name, isOn() ? "on" : _works ? "off" : "the flash chip doesn't work");
+      snprintf(reply, most, "> %s: %s", prefs.name, isOn() ? "on" : "off");
     } else {
       manage(c, reply, most);
+      // With its first password the board has an owner, and can start
+      if (open_door && prefs.password[0] && !isOn()) command("on", reply, most);
     }
   }
 };
