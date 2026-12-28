@@ -117,7 +117,13 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TESTED: ${{ needs.test.result }}
         run: |
           gh issue list --state open --search 'in:title "MeshCore has changed"' --json number --jq length | grep -qx 0 || exit 0
-          gh issue create --title "MeshCore has changed, and the board no longer fits" \
-            --body "Merging or testing failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ "$TESTED" = success ]; then
+            gh issue create --title "MeshCore has changed: please merge by hand" \
+              --body "All tests passed, but the result could not be pushed. GitHub refuses that when MeshCore changed its own workflows. $run"
+          else
+            gh issue create --title "MeshCore has changed, and the board no longer fits" --body "Merging, testing or building failed: $run"
+          fi
