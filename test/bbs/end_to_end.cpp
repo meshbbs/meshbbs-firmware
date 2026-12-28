@@ -224,6 +224,13 @@ static void aDay(World& w, TheBoard& board, Person& owner, Person& guest) {
   CHECK(has(w.ask(owner, "E Gus See you there"), "Posted #2"));
   CHECK(has(w.ask(guest, "M"), "See you there"));
 
+  // Starting over, as after tidying up, forgets nothing
+  w.pass(20000);
+  CHECK(bbs_open(8) == 1);
+  w.pass(5000);
+  CHECK(has(w.ask(owner, "R"), "Anybody on the hill"));
+  CHECK(has(w.ask(owner, "H"), ".AD"));
+
   // Managing it from the app, and nobody else can
   CHECK(w.manage(owner, "set name Hill board") == "OK");
   CHECK(string(board.prefs.name) == "Hill board");

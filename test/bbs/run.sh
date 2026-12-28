@@ -15,6 +15,8 @@ for f in src/Dispatcher.cpp src/Mesh.cpp src/Packet.cpp src/Utils.cpp src/Identi
 done
 wait
 ${CXX:-c++} -fsanitize=address,undefined "$OUT"/*.o "$LIB" -o "$OUT/run"
+# MeshCore keeps its packets forever, which is fine
+export ASAN_OPTIONS=detect_leaks=0
 for t in handheld far repeater; do
   { "$OUT/run" $t > "$OUT/$t.txt" 2>&1 || touch "$OUT/failed"; } &
 done

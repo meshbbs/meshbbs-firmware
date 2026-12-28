@@ -11,7 +11,15 @@
 StdRNG fast_rng;
 SimpleMeshTables tables;
 
+#ifdef WITH_BBS
+#include <helpers/bbs/BbsGuest.h>
+SharedRadio bbs_radio(radio_driver, false);
+BbsGuest bbs(board, bbs_radio, fast_rng, rtc_clock);
+void bbs_command(const char* command, char* reply, size_t most) { bbs.command(command, reply, most); }
+MyMesh the_mesh(board, bbs_radio.host, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
+#else
 MyMesh the_mesh(board, radio_driver, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
+#endif
 
 void halt() {
   while (1) ;
@@ -100,6 +108,9 @@ void setup() {
   sensors.begin();
 
   the_mesh.begin(fs);
+#ifdef WITH_BBS
+  bbs.begin(fs);
+#endif
 
 #ifdef DISPLAY_CLASS
   ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION, "< Repeater >");
@@ -191,6 +202,9 @@ void loop() {
 #endif
 
   the_mesh.loop();
+#ifdef WITH_BBS
+  bbs.loop(the_mesh.getNodePrefs()->bw, the_mesh.getNodePrefs()->sf);
+#endif
   sensors.loop();
 #ifdef DISPLAY_CLASS
   ui_task.loop();
@@ -200,7 +214,12 @@ void loop() {
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
 #endif
-  if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork()) {
+#ifdef WITH_BBS
+  bool bbs_busy = bbs.hasPendingWork();
+#else
+  const bool bbs_busy = false;
+#endif
+  if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork() && !bbs_busy) {
 #if defined(NRF52_PLATFORM)
     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
 #else

@@ -43,6 +43,7 @@ class BbsMesh : public mesh::Mesh {
     mesh::Identity id;
     uint8_t secret[PUB_KEY_SIZE];
     uint8_t role, path_len, path[MAX_PATH_SIZE], hash_size;
+    bool changed;   // the board doesn't know about `role` yet
     uint32_t last_message, last_request, used;
   } _people[BBS_PEOPLE];
   uint8_t _count = 0, _matches[BBS_PEOPLE];
@@ -259,7 +260,7 @@ class BbsMesh : public mesh::Mesh {
     p->used = ++_uses;
     p->hash_size = pkt->getPathHashSize();
     if (pkt->isRouteFlood()) p->path_len = NO_PATH;
-    bbs_owner(p->id.pub_key, role == ADMIN);
+    p->changed = true;
 
     uint8_t r[13] = {};
     uint32_t now = getRTCClock()->getCurrentTimeUnique();
@@ -434,7 +435,7 @@ public:
       for (int i = 0; changed && i < _count; i++) {
         if (_people[i].role != ADMIN) continue;
         _people[i].role = MEMBER;
-        bbs_owner(_people[i].id.pub_key, 0);
+        _people[i].changed = true;
       }
     } else if (strncmp(c, "set guest.password", 18) == 0 && (c[18] == ' ' || !c[18])) {
       changed = set(prefs.guest_password, sizeof(prefs.guest_password), c[18] ? c + 19 : "", reply, most);
@@ -455,8 +456,16 @@ public:
     if (changed) savePrefs();
   }
 
+  /** \brief  True while something still has to be done, so not a good time to sleep. */
+  bool hasPendingWork() const { return _command_len > 0 || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0; }
+
   void loop() {
     mesh::Mesh::loop();
+    for (int i = 0; i < _count; i++) {
+      if (!_people[i].changed) continue;
+      _people[i].changed = false;
+      bbs_owner(_people[i].id.pub_key, _people[i].role == ADMIN);
+    }
     uint32_t ms = _ms_now();
     _ms += ms - _last_ms;
     _last_ms = ms;

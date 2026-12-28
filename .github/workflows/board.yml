@@ -25,3 +25,37 @@ jobs:
           path: .board
           persist-credentials: false
       - run: test/bbs/run.sh .board/board
+
+  firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: meshbbs/meshbbs-nano
+          ref: nrf52
+          path: .board
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install platformio==6.2.0 pyelftools==0.32
+      - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabihf
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.platformio
+          key: platformio-board-${{ hashFiles('platformio.ini', 'variants/meshbbs/platformio.ini') }}
+          restore-keys: platformio-board-
+      # MeshCore's own version of the same firmware must keep building too
+      - run: pio run -e Xiao_nrf52_repeater
+      - run: variants/meshbbs/build.sh .board/board
+      - run: |
+          mkdir out
+          cp .pio/build/meshbbs_repeater_xiao_nrf52/firmware.uf2 out/meshbbs-repeater-xiao-nrf52.uf2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware
+          path: out/

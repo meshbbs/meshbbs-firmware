@@ -1374,6 +1374,14 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     command += 3;
   }
 
+#ifdef WITH_BBS
+  extern void bbs_command(const char* command, char* reply, size_t most);
+  if (strncmp(command, "bbs ", 4) == 0) {
+    bbs_command(command + 4, reply, 150);
+    return;
+  }
+#endif
+
   // handle ACL related commands
   if (memcmp(command, "setperm ", 8) == 0) {   // format:  setperm {pubkey-hex} {permissions-int8}
     char* hex = &command[8];
