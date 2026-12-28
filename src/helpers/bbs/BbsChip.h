@@ -5,6 +5,8 @@
 #include <CustomLFS_QSPIFlash.h>
 
 extern "C" {
+uint32_t bbs_open(uint32_t seed);
+uint32_t bbs_untidy();
 uint32_t bbs_chip_size();
 uint32_t bbs_chip_read(uint32_t at, uint8_t *to, uint32_t len);
 uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len);
@@ -100,3 +102,12 @@ uint32_t bbs_chip_size() { return bbs_chip.room(); }
 uint32_t bbs_chip_read(uint32_t at, uint8_t *to, uint32_t len) { return bbs_chip.read(at, to, len); }
 uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len) { return bbs_chip.write(at, from, len); }
 uint32_t bbs_chip_erase(uint32_t at) { return bbs_chip.erase(at); }
+
+class BbsStore {
+  bool _runs = false;
+public:
+  /** \brief  Starts the board, also again. The chip only runs once this is called. */
+  bool open(uint32_t seed) { return (_runs || (_runs = bbs_chip.begin())) && bbs_open(seed) == 1; }
+  bool untidy() { return bbs_untidy(); }
+  void rest() { bbs_chip.close(); }
+};

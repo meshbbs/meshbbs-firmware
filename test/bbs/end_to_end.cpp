@@ -155,12 +155,18 @@ static RegionMap regions(keys);
 static TransportKey usual_region = {};
 mesh::LocalIdentity radio_new_identity() { static Rng rng(now_ms); return mesh::LocalIdentity(&rng); }
 
+// The other node in the same radio, if that is a phone's
+static const mesh::Identity* phone = nullptr;
+
 struct TheBoard : Parts, BbsGuest {
   explicit TheBoard(SharedRadio& r) : Parts(99), BbsGuest(the_board, r, rng, rtc, [](mesh::Packet* asked, TransportKey& scope) {
     return bbsScopeFor(regions, usual_region, asked, scope);
   }) {
     r.setGuestOn(false);
-    begin(&files);
+#ifdef BBS_FILES
+    keepIn(&files);
+#endif
+    begin(&files, phone);
   }
   string order(const char* c) { char r[160] = {}; command(c, r, sizeof(r)); return r; }
 };
@@ -218,7 +224,10 @@ struct World {
 // What people do, whoever and wherever they are
 static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, Person& guest) {
   // Fresh from the box: nobody there, and the chip isn't even running
-  CHECK(!board->isOn() && bbs_chip.started == 0);
+  CHECK(!board->isOn());
+#ifndef BBS_FILES
+  CHECK(bbs_chip.started == 0);
+#endif
   CHECK(w.logIn(guest, "") == -1);
   // Without a password there is no admin, also not with the one everybody knows
   CHECK(has(board->order("on"), "OK, on"));
@@ -245,7 +254,11 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
 
   // Starting over, as after tidying up, forgets nothing
   w.pass(20000);
-  CHECK(bbs_open(8) == 1);
+  BbsStore again;
+#ifdef BBS_FILES
+  again.use(&files);
+#endif
+  CHECK(again.open(8));
   w.pass(5000);
   CHECK(has(w.ask(owner, "R"), "Anybody on the hill"));
   CHECK(has(w.ask(owner, "H"), ".AD"));
@@ -293,12 +306,16 @@ static void quiet(World& w, int& sent) {
   w.pass(60000);
   int before = sent;
   woken = 0;
+#ifndef BBS_FILES
   int uses = bbs_chip.uses;
+#endif
   w.pass(1800000);
   CHECK(sent == before);
   CHECK(woken >= 29 && woken <= 40);   // once a minute
+#ifndef BBS_FILES
   CHECK(bbs_chip.uses == uses && !NRF_QSPI->ENABLE);
   CHECK(bbs_chip.opened > 5 && bbs_chip.misuses == 0);
+#endif
 }
 
 static void inAHandheld(bool far, bool region = false) {
@@ -306,6 +323,7 @@ static void inAHandheld(bool far, bool region = false) {
   Chip mine(w.air), theirs(w.air), middle(w.air);
   SharedRadio radio(mine, true);
   Person owner(1, radio.host), guest(2, theirs);
+  phone = &owner.self_id;
   BoardPtr board(new TheBoard(radio));
   Repeater repeater(3, middle);
   TransportKey middle_region;
@@ -331,15 +349,63 @@ static void inAHandheld(bool far, bool region = false) {
   }
   CHECK(guest.room()->out_path_len == (far ? 1 : 0));
   quiet(w, mine.sent);
+  // The phone and the board in its own radio don't need the air
+  int before = mine.sent;
+  CHECK(w.logIn(owner, "other") == 3);
+  CHECK(has(w.ask(owner, "E Only for those who come by"), "Posted"));
+  CHECK(w.manage(owner, "get name") == "> Hill board");
+  CHECK(mine.sent == before);
+  CHECK(w.logIn(guest, "friends") == 2);
+  CHECK(has(w.ask(guest, "N"), "come by") && mine.sent > before);
+  CHECK(mine.mistakes == 0);
+}
+
+#ifdef BBS_FILES
+// The owner only has the radio and its menu
+static void fromTheMenu() {
+  World w;
+  Chip mine(w.air);
+  SharedRadio radio(mine, true);
+  Person owner(1, radio.host);
+  phone = &owner.self_id;
+  BoardPtr board(new TheBoard(radio));
+  w.all = {[&] { owner.loop(); }, [&] { board->loop(62.5, 8); }};
+  CHECK(board->toggle() && board->isOn() && strlen(board->prefs.password) == 6);
+  w.pass(1000);
+  owner.known = board->self_id;
+  CHECK(owner.room() && owner.room()->type == ADV_TYPE_ROOM && string(owner.room()->name) == board->prefs.name);
+  CHECK(w.logIn(owner, board->prefs.password) == 3);
+  CHECK(has(w.ask(owner, "REGISTER Olive"), "sysop"));
+
+  // More than fits: the oldest go, the newest stay
+  for (int i = 1; i <= 150; i++) CHECK(has(w.ask(owner, "E " + string(80, 'x') + " number " + std::to_string(i)), "Posted"));
+  w.pass(70000);
+  size_t size = files.all["/bbs.log"].size();
+  CHECK(size > BBS_LOG_BYTES / 2 && size <= BBS_LOG_BYTES + 1000 && !files.exists("/bbs.new"));
+  CHECK(has(w.ask(owner, "R"), "number 150") && !has(w.ask(owner, "R 1"), "number 1"));
+  CHECK(has(w.ask(owner, "H"), ".AD"));
+  // The power goes between the last two steps of tidying up
+  files.rename("/bbs.log", "/bbs.new");
+  string password = board->prefs.password;
+  board.reset();
+  board.reset(new TheBoard(radio));
+  CHECK(w.logIn(owner, password.c_str()) == 3);
+  CHECK(has(w.ask(owner, "R"), "number 150"));
+
+  CHECK(board->toggle() && !board->isOn());
+  CHECK(board->toggle() && password == board->prefs.password);
+  CHECK(mine.sent == 0);   // all of this without a single transmission
+}
+#else
+static void aSlowChip(World& w, Person& guest) {
   // Should the chip not answer at once, nothing is lost, and it stays awake
   CHECK(w.logIn(guest, "friends") == 2);
   bbs_chip.failures = 1;
   CHECK(has(w.ask(guest, "E Did this arrive?"), "Posted"));
   CHECK(has(w.ask(guest, "R"), "Did this arrive?"));
   CHECK(NRF_QSPI->ENABLE && bbs_chip.misuses == 0);
-  CHECK(mine.mistakes == 0);
 }
-
+#endif
 static void inARepeater() {
   World w;
   Chip mast(w.air), one(w.air), two(w.air);
@@ -354,6 +420,9 @@ static void inARepeater() {
   guest.meet(*board);
   aDay(w, radio, board, owner, guest);
   quiet(w, mast.sent);
+#ifndef BBS_FILES
+  aSlowChip(w, guest);
+#endif
   CHECK(mast.mistakes == 0);
 }
 
@@ -363,6 +432,9 @@ int main(int argc, char** argv) {
   else if (what == "far") inAHandheld(true);
   else if (what == "region") inAHandheld(true, true);
   else if (what == "repeater") inARepeater();
+#ifdef BBS_FILES
+  else if (what == "menu") fromTheMenu();
+#endif
   else return 2;
   std::cout << (bad ? "FAIL " : "ok   ") << what << "\n";
   return bad != 0;

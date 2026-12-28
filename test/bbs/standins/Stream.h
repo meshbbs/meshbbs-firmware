@@ -28,7 +28,14 @@ struct File : Stream {
   size_t at = 0;
   explicit operator bool() const { return data; }
   using Stream::read;
-  size_t write(const uint8_t* b, size_t n) override { data->append((const char*)b, n); return n; }
+  size_t write(const uint8_t* b, size_t n) override {
+    if (at + n > data->size()) data->resize(at + n);
+    memcpy(&(*data)[at], b, n);
+    at += n;
+    return n;
+  }
+  bool seek(uint32_t to) { if (to > data->size()) return false; at = to; return true; }
+  uint32_t size() const { return data->size(); }
   size_t readBytes(uint8_t* to, size_t n) override {
     n = std::min(n, data->size() - at);
     memcpy(to, data->data() + at, n);
@@ -48,12 +55,18 @@ struct Files {
   bool exists(const char* name) { return all.count(name); }
   bool remove(const char* name) { return all.erase(name); }
   bool mkdir(const char*) { return true; }
+  bool rename(const char* from, const char* to) {
+    if (!exists(from)) return false;
+    all[to] = all[from];
+    return all.erase(from);
+  }
   File open(const char* name, const char* how = "r", bool = false) {
     File f;
     if (*how == 'r' && !exists(name)) return f;
-    if (*how != 'r') writes++;
+    if (*how != 'r' && !strcmp(name, "/bbs_prefs")) writes++;
     if (*how == 'w') all[name].clear();
     f.data = &all[name];
+    if (*how != 'r') f.at = f.data->size();
     return f;
   }
 };

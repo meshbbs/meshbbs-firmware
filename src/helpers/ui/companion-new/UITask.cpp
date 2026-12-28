@@ -36,6 +36,9 @@
 #define CTL_TYPE_NODE_DISCOVER_RESP     0x90
 
 #include "icons.h"
+#ifdef WITH_BBS
+  #include <helpers/bbs/BbsSwitch.h>
+#endif
 
 class SplashScreen : public UIScreen {
   UITask* _task;
@@ -128,6 +131,9 @@ class HomeScreen : public UIScreen {
     RADIO,
 #ifdef BLE_PIN_CODE
     BLUETOOTH,
+#endif
+#ifdef WITH_BBS
+    BOARD,
 #endif
     ADVERT,
 #if ENV_INCLUDE_GPS == 1
@@ -493,6 +499,22 @@ public:
       display.setTextSize(1);
       display.drawTextCentered(display.width() / 2, 64 - 11, "toggle: " PRESS_LABEL);
 #endif
+#ifdef WITH_BBS
+    } else if (_page == HomePage::BOARD) {
+      BbsStatus bbs = bbs_status();
+      char line[40];
+      display.setColor(UIColor::primary_txt);
+      display.setTextSize(1);
+      snprintf(line, sizeof(line), "BBS: %s", bbs.on ? "ON" : "OFF");
+      display.drawTextCentered(display.width() / 2, 20, line);
+      if (bbs.on) {
+        display.drawTextEllipsized(0, 31, display.width(), bbs.name);
+        snprintf(line, sizeof(line), "admin: %s", bbs.password);
+        display.drawTextEllipsized(0, 42, display.width(), line);
+      }
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextCentered(display.width() / 2, 64 - 11, "toggle: " PRESS_LABEL);
+#endif
     } else if (_page == HomePage::ADVERT) {
       display.setColor(UIColor::corp_blue);
       display.drawXbm((display.width() - 32) / 2, 18, advert_icon, 32, 32);
@@ -714,6 +736,12 @@ public:
       } else {
         _task->enableBluetooth();
       }
+      return true;
+    }
+#endif
+#ifdef WITH_BBS
+    if (c == KEY_ENTER && _page == HomePage::BOARD) {
+      if (!bbs_toggle()) _task->showAlert("BBS: no storage", 1500);
       return true;
     }
 #endif

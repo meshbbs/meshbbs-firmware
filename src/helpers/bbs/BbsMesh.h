@@ -9,6 +9,7 @@
 #include <Mesh.h>
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/ReplyEchoGuard.h>
+#include "SharedRadio.h"
 #include <helpers/TransportKeyStore.h>
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/UTF8Helpers.h>
@@ -38,7 +39,7 @@ struct BbsPrefs {
   char guest_password[16];  // empty: everybody may log in
 };
 
-class BbsMesh : public mesh::Mesh {
+class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   static const uint8_t NO_PATH = 0xFF, FRAME = 176, FRAMES = 6;
   static const uint8_t LOGIN_OK = 0, GET_STATUS = 1, KEEP_ALIVE = 2;   // see simple_room_server
   static const uint8_t MEMBER = 2, ADMIN = 3;                          // see ClientACL.h
@@ -63,6 +64,9 @@ class BbsMesh : public mesh::Mesh {
   // What the board is waiting for: receipts of its latest message
   uint32_t _acks[4] = {};
   uint8_t _next_ack = 0;
+  // Receipts for the phone of this very radio
+  uint32_t _home_acks[4] = {};
+  uint8_t _next_home_ack = 0;
   // For the board, which is slower than the radio. Handled in loop(), where
   // there is still enough of the stack left.
   struct Frame { uint8_t len, data[FRAME]; } _msgs[FRAMES], _news[FRAMES];
@@ -248,6 +252,42 @@ class BbsMesh : public mesh::Mesh {
     tell(f, sizeof(f));
   }
 
+  static bool among(const uint32_t (&acks)[4], const uint8_t* ack) {
+    for (uint32_t a : acks) if (a != 0 && memcmp(&a, ack, 4) == 0) return true;
+    return false;
+  }
+
+  // Between the phone of this radio and the board. Part of a key isn't enough to
+  // be sure, so this looks at the signature, which takes the key they share.
+  bool staysHome(const uint8_t* raw, int len, bool from_host) override {
+    mesh::Packet pkt;
+    if (!_host || !pkt.readFrom(raw, len) || pkt.getPathHashCount() > 0) return false;
+    const uint8_t* p = pkt.payload;
+    const mesh::Identity& to = from_host ? (const mesh::Identity&)self_id : *_host;
+    uint8_t secret[PUB_KEY_SIZE], data[MAX_PACKET_PAYLOAD];
+    int skip = 2;
+    switch (pkt.getPayloadType()) {
+      case PAYLOAD_TYPE_ACK:
+        return pkt.payload_len >= 4 && among(from_host ? _acks : _home_acks, p);
+      case PAYLOAD_TYPE_ANON_REQ:
+        skip = 1 + PUB_KEY_SIZE;
+        if (!from_host || pkt.payload_len <= skip || !to.isHashMatch(p) || !_host->matches(p + 1)) return false;
+        self_id.calcSharedSecret(secret, *_host);
+        break;
+      case PAYLOAD_TYPE_PATH:
+      case PAYLOAD_TYPE_REQ:
+      case PAYLOAD_TYPE_RESPONSE:
+      case PAYLOAD_TYPE_TXT_MSG: {
+        Person* owner = find(_host->pub_key, PUB_KEY_SIZE);
+        if (!owner || pkt.payload_len <= skip || !to.isHashMatch(p)) return false;
+        memcpy(secret, owner->secret, PUB_KEY_SIZE);
+        break;
+      }
+      default: return false;
+    }
+    return mesh::Utils::MACThenDecrypt(secret, data, p + skip, pkt.payload_len - skip) > 0;
+  }
+
   bool received(const uint8_t* ack) {
     for (uint32_t& a : _acks) {
       if (a == 0 || memcmp(&a, ack, 4) != 0) continue;
@@ -379,6 +419,7 @@ class BbsMesh : public mesh::Mesh {
       if (!again) _posts++;
       uint32_t ack;
       mesh::Utils::sha256((uint8_t*)&ack, 4, data, 5 + n, p.id.pub_key, PUB_KEY_SIZE);
+      if (_host && p.id.matches(*_host)) _home_acks[_next_home_ack++ % 4] = ack;
       deliver(p, createAck(ack), ACK_DELAY);
     } else if ((kind == TXT_TYPE_CLI_DATA || kind == TXT_TYPE_CLI_COMMAND) && p.role == ADMIN && !again) {
       uint8_t r[5 + 160] = {};
@@ -452,6 +493,20 @@ class BbsMesh : public mesh::Mesh {
   }
 
 protected:
+  // The other node in this radio, if somebody uses it to write to the board
+  const mesh::Identity* _host = nullptr;
+
+  /** \brief  Everything somebody needs to add the board to their contacts. */
+  uint8_t card(uint8_t* raw) {
+    mesh::Packet* pkt = advert();
+    if (!pkt) return 0;
+    pkt->header = (pkt->header & ~PH_ROUTE_MASK) | ROUTE_TYPE_FLOOD;
+    pkt->path_len = 0;
+    uint8_t n = pkt->writeTo(raw);
+    releasePacket(pkt);
+    return n;
+  }
+
   /**
    * \brief  The region for an answer to this packet, or for everything else if there is none.
    * \returns  false if it should go out without one.
@@ -470,10 +525,7 @@ public:
 
   /** \brief  Announces the board to everybody in reach. Only when somebody asks for it. */
   void advertise() {
-    uint8_t d[MAX_ADVERT_DATA_SIZE];
-    AdvertDataBuilder b(ADV_TYPE_ROOM, prefs.name);
-    uint8_t n = b.encodeTo(d);
-    mesh::Packet* pkt = createAdvert(self_id, d, n);
+    mesh::Packet* pkt = advert();
     TransportKey scope;
     bool scoped = scopeFor(nullptr, scope);
     if (pkt) flood(pkt, 0, 1, scoped ? &scope : nullptr);
@@ -549,5 +601,10 @@ public:
   }
 
 private:
+  mesh::Packet* advert() {
+    uint8_t d[MAX_ADVERT_DATA_SIZE];
+    AdvertDataBuilder b(ADV_TYPE_ROOM, prefs.name);
+    return createAdvert(self_id, d, b.encodeTo(d));
+  }
   uint32_t _ms_now() { return futureMillis(0); }
 };

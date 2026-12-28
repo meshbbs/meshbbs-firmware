@@ -114,7 +114,19 @@ MultiSerialInterface interface_manager;
 /* GLOBAL OBJECTS */
 StdRNG fast_rng;
 SimpleMeshTables tables;
+#ifdef WITH_BBS
+#include <helpers/bbs/BbsGuest.h>
+#include <helpers/bbs/BbsSwitch.h>
+SharedRadio bbs_radio(radio_driver, true);
+bool bbs_scope(mesh::Packet* asked, TransportKey& scope);
+BbsGuest bbs(board, bbs_radio, fast_rng, rtc_clock, bbs_scope);
+MyMesh the_mesh(bbs_radio.host, fast_rng, rtc_clock, tables, store);
+bool bbs_scope(mesh::Packet* asked, TransportKey& scope) { return the_mesh.scopeFor(asked, scope); }
+BbsStatus bbs_status() { return {bbs.isOn(), bbs.prefs.name, bbs.prefs.password}; }
+bool bbs_toggle() { return bbs.toggle(); }
+#else
 MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
+#endif
 
 /* END GLOBAL OBJECTS */
 
@@ -187,6 +199,11 @@ void setup() {
   the_mesh.begin();
 #else
   #error "need to define filesystem"
+#endif
+
+#ifdef WITH_BBS
+  bbs.keepIn(&QSPIFlash);
+  bbs.begin(&InternalFS, &the_mesh.self_id);
 #endif
 
 #ifdef BLE_PIN_CODE // 123456 by default
@@ -336,6 +353,9 @@ void setup() {
 // Called from loop() and from the display busy hook, so both always run the same set.
 static void loopCore() {
   the_mesh.loop();
+#ifdef WITH_BBS
+  bbs.loop(the_mesh.getNodePrefs()->bw, the_mesh.getNodePrefs()->sf);
+#endif
   interface_manager.loop();
   sensors.loop();
 }
@@ -363,7 +383,12 @@ void loop() {
   external_watchdog.loop();
 #endif
 
-  if (!the_mesh.hasPendingWork()) {
+#ifdef WITH_BBS
+  bool bbs_busy = bbs.hasPendingWork();
+#else
+  const bool bbs_busy = false;
+#endif
+  if (!the_mesh.hasPendingWork() && !bbs_busy) {
 #if defined(NRF52_PLATFORM)
     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
 #endif

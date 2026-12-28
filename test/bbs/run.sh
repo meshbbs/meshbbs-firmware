@@ -5,20 +5,28 @@ cd "$(dirname "$0")/../.."
 BOARD=${1:-../meshbbs-nano/board}
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
-(cd "$BOARD" && cargo rustc -q --release -p glue --features flash --crate-type staticlib)
-LIB=$(ls "$BOARD"/target/release/libglue.a)
+# The two ways of keeping messages: a chip for a repeater, a file for a handheld
+for kind in chip files; do
+  (cd "$BOARD" && cargo rustc -q --release -p glue --features "$([ $kind = chip ] && echo flash)" --crate-type staticlib)
+  cp "$BOARD/target/release/libglue.a" "$OUT/$kind.a"
+done
+FLAGS="-std=c++17 -O1 -g -w -include test/bbs/standins/Stream.h -fsanitize=address,undefined -DMAX_CONTACTS=8 -I test/bbs/standins -I src -I lib/ed25519"
 for f in lib/ed25519/*.c; do ${CC:-cc} -O1 -w -c "$f" -o "$OUT/$(basename "$f").o" & done
-for f in src/Dispatcher.cpp src/Mesh.cpp src/Packet.cpp src/Utils.cpp src/Identity.cpp src/helpers/BaseChatMesh.cpp \
-         src/helpers/AdvertDataHelpers.cpp src/helpers/RegionMap.cpp src/helpers/TransportKeyStore.cpp src/helpers/IdentityStore.cpp src/helpers/StaticPoolPacketManager.cpp test/bbs/end_to_end.cpp; do
-  ${CXX:-c++} -std=c++17 -O1 -g -w -include test/bbs/standins/Stream.h -fsanitize=address,undefined -DMAX_CONTACTS=8 -I test/bbs/standins -I src -I lib/ed25519 \
-    -c "$f" -o "$OUT/$(basename "$f").o" &
+for f in src/Dispatcher.cpp src/Mesh.cpp src/Packet.cpp src/Utils.cpp src/Identity.cpp src/helpers/BaseChatMesh.cpp src/helpers/RegionMap.cpp \
+         src/helpers/TransportKeyStore.cpp src/helpers/IdentityStore.cpp src/helpers/AdvertDataHelpers.cpp src/helpers/StaticPoolPacketManager.cpp; do
+  ${CXX:-c++} $FLAGS -c "$f" -o "$OUT/$(basename "$f").o" &
+done
+${CXX:-c++} $FLAGS -c test/bbs/end_to_end.cpp -o "$OUT/chip" &
+${CXX:-c++} $FLAGS -DBBS_FILES -DBBS_LOG_BYTES=9000 -c test/bbs/end_to_end.cpp -o "$OUT/files" &
+wait
+for kind in chip files; do
+  ${CXX:-c++} -fsanitize=address,undefined "$OUT"/*.o -x none "$OUT/$kind" "$OUT/$kind.a" -o "$OUT/run-$kind" &
 done
 wait
-${CXX:-c++} -fsanitize=address,undefined "$OUT"/*.o "$LIB" -o "$OUT/run"
 # MeshCore keeps its packets forever, which is fine
 export ASAN_OPTIONS=detect_leaks=0
-for t in handheld far region repeater; do
-  { "$OUT/run" $t > "$OUT/$t.txt" 2>&1 || touch "$OUT/failed"; } &
+for t in chip:repeater files:handheld files:far files:region files:menu; do
+  { "$OUT/run-${t%:*}" "${t#*:}" > "$OUT/$t.txt" 2>&1 || touch "$OUT/failed"; } &
 done
 wait
 cat "$OUT"/*.txt

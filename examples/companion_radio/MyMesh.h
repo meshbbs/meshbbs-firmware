@@ -94,6 +94,14 @@ public:
 
   const char *getNodeName();
   NodePrefs *getNodePrefs();
+#ifdef WITH_BBS
+  // The region for the board's answers: a phone only knows its own
+  bool scopeFor(mesh::Packet* asked, TransportKey& scope) {
+    memcpy(scope.key, _prefs.default_scope_key, sizeof(scope.key));
+    bool open = asked && asked->getRouteType() == ROUTE_TYPE_FLOOD;
+    return !open && !scope.isNull();
+  }
+#endif
   uint32_t getBLEPin();
   void setBLEPin(uint32_t active_pin);
 

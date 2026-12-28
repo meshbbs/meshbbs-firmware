@@ -18,5 +18,5 @@ compile_commands.json
 venv/
 platformio.local.ini
 
-variants/meshbbs/nrf52/
+variants/meshbbs/lib/
 .board/

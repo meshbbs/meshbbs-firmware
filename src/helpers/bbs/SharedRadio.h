@@ -3,8 +3,8 @@
 //
 // The host is the companion or repeater, and works as if it were alone: it talks
 // to the chip itself. The guest gets a copy of what the host receives, and can
-// only send while the host doesn't. What one sends, the other can hear without
-// using the air again, so a phone can write to the board in its own radio.
+// only send while the host doesn't. What one sends, the other can hear too, so a
+// phone can write to the board in its own radio. That doesn't even use the air.
 #pragma once
 
 #include <Dispatcher.h>
@@ -12,6 +12,12 @@
 
 class SharedRadio {
 public:
+  /** \brief  Knows which packets are from one node here to the other. */
+  struct Home {
+    virtual bool staysHome(const uint8_t* raw, int len, bool from_host) = 0;
+  };
+  Home* home = nullptr;
+
   class Port : public mesh::Radio {
     friend class SharedRadio;
     static const int MOST = 3;
@@ -22,6 +28,8 @@ public:
     uint8_t _first = 0, _count = 0;
     // Handed over while the other one was sending
     uint8_t _held[MAX_TRANS_UNIT], _held_len = 0;
+    // The latest one didn't have to go on the air
+    bool _at_home = false;
     // The latest packet came from the other node, or is a copy for the guest
     bool _copied = false;
     float _snr = 0, _rssi = 0;
@@ -29,13 +37,14 @@ public:
     bool isHost() const { return this == &_all.host; }
     bool otherSends() const { return _all._sending && _all._sending != this; }
 
-    void hear(const uint8_t* raw, int len, float snr, float rssi) {
-      if (_count == MOST) return;
+    bool hear(const uint8_t* raw, int len, float snr, float rssi) {
+      if (_count == MOST) return false;
       Heard& h = _heard[(_first + _count++) % MOST];
       h.len = len;
       memcpy(h.raw, raw, len);
       h.snr = snr;
       h.rssi = rssi;
+      return true;
     }
 
     int pickUp(uint8_t* to, int most) {
@@ -72,17 +81,25 @@ public:
 
     bool startSendRaw(const uint8_t* bytes, int len) override {
       if (len > MAX_TRANS_UNIT) return false;
+      if (_all._guest_on && _all.home && _all.home->staysHome(bytes, len, isHost())) {
+        _at_home = (isHost() ? _all.guest : _all.host).hear(bytes, len, 12, -30);
+        return _at_home;
+      }
       memcpy(_held, bytes, len);
       _held_len = len;
       // Otherwise it goes out as soon as the other one is done
       return otherSends() || _all.start(*this);
     }
 
-    bool isSendComplete() override { return _all._sending == this && _all._chip.isSendComplete(); }
+    bool isSendComplete() override { return _at_home || (_all._sending == this && _all._chip.isSendComplete()); }
 
     // Also called when it took too long. If the host was still waiting for its
     // turn, the guest is stuck and has to stop. Never the other way round.
     void onSendFinished() override {
+      if (_at_home) {
+        _at_home = false;
+        return;
+      }
       bool waited = _held_len > 0 && otherSends();
       _held_len = 0;
       if (_all._sending == this || (waited && isHost())) _all.finish(*_all._sending);
@@ -147,4 +164,7 @@ public:
     if (_sending != &guest) guest._held_len = 0;
   }
   bool isGuestOn() const { return _guest_on; }
+
+  /** \brief  Only the host hears this. */
+  void tellHost(const uint8_t* raw, int len) { host.hear(raw, len, 12, -30); }
 };

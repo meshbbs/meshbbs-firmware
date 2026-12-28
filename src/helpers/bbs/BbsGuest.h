@@ -7,15 +7,15 @@
 #include <helpers/StaticPoolPacketManager.h>
 #include <helpers/ArduinoHelpers.h>
 #include <target.h>
-#include "BbsChip.h"
+#ifdef BBS_FILES
+  #include "BbsFiles.h"
+#else
+  #include "BbsChip.h"
+#endif
 #include "BbsMesh.h"
 #include "SharedRadio.h"
 
-extern "C" {
-uint32_t bbs_open(uint32_t seed);
-uint32_t bbs_untidy();
-uint32_t bbs_alive();
-}
+extern "C" uint32_t bbs_alive();
 
 class BbsGuest : public BbsMesh {
 public:
@@ -34,17 +34,16 @@ private:
   float _bw = 250;
   uint8_t _sf = 10;
 
-  // The chip only runs, and uses power, once the board is on
+  BbsStore _store;
+
   bool start() {
-    if (!_works) _works = (_chip_runs || (_chip_runs = bbs_chip.begin())) && open();
+    if (!_works) _works = open();
     return _works;
   }
-  bool _chip_runs = false;
-
   bool open() {
     uint32_t seed;
     getRNG()->random((uint8_t*)&seed, sizeof(seed));
-    return bbs_open(seed) == 1;
+    return _store.open(seed);
   }
 
   void loadPrefs() {
@@ -80,8 +79,19 @@ public:
   BbsGuest(mesh::MainBoard& board, SharedRadio& radio, mesh::RNG& rng, mesh::RTCClock& rtc, ScopeFor scope_for)
     : BbsMesh(board, radio.guest, *new ArduinoMillis(), rng, rtc, *new StaticPoolPacketManager(12), *new SimpleMeshTables()), _shared(radio), _scope_for(scope_for) { }
 
-  void begin(FILESYSTEM* fs) {
+#ifdef BBS_FILES
+  /** \brief  Where the messages go. Comes before begin(). */
+  void keepIn(FILESYSTEM* fs) { _store.use(fs); }
+#endif
+
+  /**
+   * \param phone  the other node in this radio, if it is for a phone. What the
+   *    two say to each other then doesn't go on the air.
+  */
+  void begin(FILESYSTEM* fs, const mesh::Identity* phone = nullptr) {
     _fs = fs;
+    _host = phone;
+    _shared.home = phone ? this : nullptr;
     IdentityStore store(*fs, "");
     if (!store.load("_bbs", self_id)) {
       do self_id = radio_new_identity();
@@ -91,7 +101,7 @@ public:
     snprintf(prefs.name, sizeof(prefs.name), "MeshBBS %02X%02X", self_id.pub_key[0], self_id.pub_key[1]);
     loadPrefs();
     if (isOn() && !start()) _shared.setGuestOn(false);
-    if (!isOn()) bbs_chip.close();
+    if (!isOn()) _store.rest();
     mesh::Mesh::begin();
   }
 
@@ -101,7 +111,7 @@ public:
   bool turn(bool on) {
     if (on && !start()) return false;
     _shared.setGuestOn(on);
-    if (!on) bbs_chip.close();
+    if (!on) _store.rest();
     savePrefs();
     return true;
   }
@@ -113,11 +123,22 @@ public:
     _bw = bw_khz;
     _sf = sf;
     BbsMesh::loop();
-    if (!BbsMesh::hasPendingWork()) bbs_chip.close();
+    if (!BbsMesh::hasPendingWork()) _store.rest();
     if (millis() - _checked < 60000 || BbsMesh::hasPendingWork()) return;
     _checked = millis();
     // Tidying up takes a moment, and only happens once in a long while
-    if ((bbs_untidy() || !bbs_alive()) && !open()) turn(_works = false);
+    if ((_store.untidy() || !bbs_alive()) && !open()) turn(_works = false);
+  }
+
+  /** \brief  The switch in a radio's own menu. The phone gets to know the board at once. */
+  bool toggle() {
+    if (isOn()) return turn(false);
+    if (!prefs.password[0]) snprintf(prefs.password, sizeof(prefs.password), "%06u", (unsigned)getRNG()->nextInt(0, 1000000));
+    if (!turn(true)) return false;
+    uint8_t raw[MAX_TRANS_UNIT];
+    uint8_t n = card(raw);
+    if (n) _shared.tellHost(raw, n);
+    return true;
   }
 
   /** \brief  "bbs ..." on the radio's own console or admin page. */
