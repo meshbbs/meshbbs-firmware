@@ -1,8 +1,8 @@
 // Two nodes on one radio, with MeshCore's own scheduler and a chip that
 // complains when it is used wrongly.
 #include <gtest/gtest.h>
-#include <Dispatcher.h>
-#include <helpers/StaticPoolPacketManager.h>
+#include "Dispatcher.cpp"
+#include "helpers/StaticPoolPacketManager.cpp"
 #include <helpers/bbs/SharedRadio.h>
 #include <string>
 #include <vector>
