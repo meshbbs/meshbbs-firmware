@@ -19,8 +19,8 @@ uint8_t* bbs_input();
 const uint8_t* bbs_output();
 uint32_t bbs_receive(uint32_t len, uint64_t ms, uint32_t unix_time);
 uint32_t bbs_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet);
-/// This person proved to be the owner, or no longer is.
-void bbs_owner(const uint8_t* key, uint32_t is);
+/// Somebody logged in. Has to come before what they write.
+void bbs_login(const uint8_t* key, uint32_t owner);
 }
 
 #ifndef BBS_PEOPLE
@@ -43,7 +43,7 @@ class BbsMesh : public mesh::Mesh {
     mesh::Identity id;
     uint8_t secret[PUB_KEY_SIZE];
     uint8_t role, path_len, path[MAX_PATH_SIZE], hash_size;
-    bool changed;   // the board doesn't know about `role` yet
+    bool changed;   // the board doesn't know yet
     uint32_t last_message, last_request, used;
   } _people[BBS_PEOPLE];
   uint8_t _count = 0, _matches[BBS_PEOPLE];
@@ -67,11 +67,16 @@ class BbsMesh : public mesh::Mesh {
     return true;
   }
 
+  // Nobody if part of a key fits more than one: better no answer than one to
+  // the wrong person
   Person* find(const uint8_t* key, int len) {
+    Person* found = nullptr;
     for (int i = 0; i < _count; i++) {
-      if (memcmp(_people[i].id.pub_key, key, len) == 0) return &_people[i];
+      if (memcmp(_people[i].id.pub_key, key, len) != 0) continue;
+      if (found) return nullptr;
+      found = &_people[i];
     }
-    return nullptr;
+    return found;
   }
 
   // Whoever was quiet the longest makes room, admins last
@@ -464,7 +469,7 @@ public:
     for (int i = 0; i < _count; i++) {
       if (!_people[i].changed) continue;
       _people[i].changed = false;
-      bbs_owner(_people[i].id.pub_key, _people[i].role == ADMIN);
+      bbs_login(_people[i].id.pub_key, _people[i].role == ADMIN);
     }
     uint32_t ms = _ms_now();
     _ms += ms - _last_ms;
