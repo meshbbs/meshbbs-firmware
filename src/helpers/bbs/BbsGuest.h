@@ -91,6 +91,7 @@ public:
     snprintf(prefs.name, sizeof(prefs.name), "MeshBBS %02X%02X", self_id.pub_key[0], self_id.pub_key[1]);
     loadPrefs();
     if (isOn() && !start()) _shared.setGuestOn(false);
+    if (!isOn()) bbs_chip.close();
     mesh::Mesh::begin();
   }
 
@@ -100,6 +101,7 @@ public:
   bool turn(bool on) {
     if (on && !start()) return false;
     _shared.setGuestOn(on);
+    if (!on) bbs_chip.close();
     savePrefs();
     return true;
   }
@@ -111,6 +113,7 @@ public:
     _bw = bw_khz;
     _sf = sf;
     BbsMesh::loop();
+    if (!BbsMesh::hasPendingWork()) bbs_chip.close();
     if (millis() - _checked < 60000 || BbsMesh::hasPendingWork()) return;
     _checked = millis();
     // Tidying up takes a moment, and only happens once in a long while

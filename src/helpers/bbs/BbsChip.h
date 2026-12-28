@@ -48,13 +48,55 @@ class BbsChip : public CustomLFS_QSPIFlash {
     _lfs_config.lookahead_buffer = looking;
   }
 
+  // The chip hardly uses power when idle, but the processor's connection to it
+  // does, for as long as it is open. So it only is while needed.
+  bool _closed = false, _stay_open = false;
+
+  bool open() {
+    if (!_closed) return true;
+    for (int tries = 0; tries < 3; tries++) {
+      NRF_QSPI->INTENCLR = 1;
+      NRF_QSPI->ENABLE = 1;
+      NRF_QSPI->EVENTS_READY = 0;
+      NRF_QSPI->TASKS_ACTIVATE = 1;
+      if (waitForQSPIReady()) {
+        NRF_QSPI->EVENTS_READY = 0;
+        _closed = false;
+        return true;
+      }
+      // Messages are worth more than power: don't try this again
+      _stay_open = true;
+      NRF_QSPI->ENABLE = 0;
+    }
+    return false;
+  }
+
 public:
   uint32_t room() const { return getFlashSize() - SPARE * SECTOR; }
+
+  /** \brief  Nothing to read or write for now. The next time opens it again. */
+  void close() {
+    if (_closed || _stay_open || !_qspi_initialized) return;
+    // Otherwise the chip might take noise for a command
+    digitalWrite(PIN_QSPI_CS, HIGH);
+    pinMode(PIN_QSPI_CS, OUTPUT);
+    NRF_QSPI->INTENCLR = 1;
+    NRF_QSPI->TASKS_DEACTIVATE = 1;
+#ifdef NRF52_PLATFORM
+    *(volatile uint32_t *)0x40029054 = 1;   // anomaly 122: it would go on using power
+#endif
+    NRF_QSPI->ENABLE = 0;
+    _closed = true;
+  }
+
+  bool read(uint32_t at, uint8_t *to, uint32_t len) { return open() && rawRead(at, to, len); }
+  bool write(uint32_t at, const uint8_t *from, uint32_t len) { return open() && rawWrite(at, from, len); }
+  bool erase(uint32_t at) { return open() && rawErase(at); }
 };
 
 static BbsChip bbs_chip;
 
 uint32_t bbs_chip_size() { return bbs_chip.room(); }
-uint32_t bbs_chip_read(uint32_t at, uint8_t *to, uint32_t len) { return bbs_chip.rawRead(at, to, len); }
-uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len) { return bbs_chip.rawWrite(at, from, len); }
-uint32_t bbs_chip_erase(uint32_t at) { return bbs_chip.rawErase(at); }
+uint32_t bbs_chip_read(uint32_t at, uint8_t *to, uint32_t len) { return bbs_chip.read(at, to, len); }
+uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len) { return bbs_chip.write(at, from, len); }
+uint32_t bbs_chip_erase(uint32_t at) { return bbs_chip.erase(at); }

@@ -293,9 +293,12 @@ static void quiet(World& w, int& sent) {
   w.pass(60000);
   int before = sent;
   woken = 0;
+  int uses = bbs_chip.uses;
   w.pass(1800000);
   CHECK(sent == before);
   CHECK(woken >= 29 && woken <= 40);   // once a minute
+  CHECK(bbs_chip.uses == uses && !NRF_QSPI->ENABLE);
+  CHECK(bbs_chip.opened > 5 && bbs_chip.misuses == 0);
 }
 
 static void inAHandheld(bool far, bool region = false) {
@@ -328,6 +331,12 @@ static void inAHandheld(bool far, bool region = false) {
   }
   CHECK(guest.room()->out_path_len == (far ? 1 : 0));
   quiet(w, mine.sent);
+  // Should the chip not answer at once, nothing is lost, and it stays awake
+  CHECK(w.logIn(guest, "friends") == 2);
+  bbs_chip.failures = 1;
+  CHECK(has(w.ask(guest, "E Did this arrive?"), "Posted"));
+  CHECK(has(w.ask(guest, "R"), "Did this arrive?"));
+  CHECK(NRF_QSPI->ENABLE && bbs_chip.misuses == 0);
   CHECK(mine.mistakes == 0);
 }
 
