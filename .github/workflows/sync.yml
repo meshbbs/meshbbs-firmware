@@ -8,46 +8,85 @@ on:
     - cron: "23 4 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  issues: write
+permissions: {}
 
 concurrency: sync
 
+env:
+  MESHCORE: https://github.com/meshcore-dev/MeshCore.git
+
 jobs:
-  sync:
+  # Runs code nobody here has seen yet, so it may do nothing but read
+  test:
     if: github.repository == 'meshbbs/meshbbs-firmware'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      GH_TOKEN: ${{ github.token }}
+    permissions:
+      contents: read
+    outputs:
+      ours: ${{ steps.merge.outputs.ours }}
+      theirs: ${{ steps.merge.outputs.theirs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: bbs
           fetch-depth: 0
+          persist-credentials: false
       - id: merge
         run: |
           git config user.name "MeshBBS sync"
           git config user.email "sync@meshbbs.org"
-          git fetch -q https://github.com/meshcore-dev/MeshCore.git main:upstream
+          git fetch -q "$MESHCORE" main:upstream
           if git merge-base --is-ancestor upstream HEAD; then
             echo "Nothing new."
-          else
-            git log --oneline HEAD..upstream | head -50
-            git merge --no-edit -m "Merge the newest MeshCore" upstream
-            echo "new=yes" >> "$GITHUB_OUTPUT"
+            exit
           fi
+          echo "ours=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "theirs=$(git rev-parse upstream)" >> "$GITHUB_OUTPUT"
+          git log --oneline HEAD..upstream | head -50
+          git merge --no-edit -m "Merge the newest MeshCore" upstream
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: steps.merge.outputs.new
+        if: steps.merge.outputs.theirs
         with:
           python-version: "3.13"
-      - if: steps.merge.outputs.new
+      - if: steps.merge.outputs.theirs
         run: pip install platformio==6.2.0 && pio test -e native
-      - if: steps.merge.outputs.new
-        run: git push origin HEAD:bbs upstream:main
-      - if: failure()
+
+  # Merges exactly what was tested, and runs nothing of it
+  push:
+    needs: test
+    if: needs.test.outputs.theirs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      OURS: ${{ needs.test.outputs.ours }}
+      THEIRS: ${{ needs.test.outputs.theirs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.test.outputs.ours }}
+          fetch-depth: 0
+      - run: |
+          git config user.name "MeshBBS sync"
+          git config user.email "sync@meshbbs.org"
+          git fetch -q "$MESHCORE" main
+          git merge --no-edit -m "Merge the newest MeshCore" "$THEIRS"
+          git push origin HEAD:bbs "$THEIRS:refs/heads/main"
+
+  tell:
+    needs: [test, push]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh issue list --state open --search "in:title \"MeshCore has changed\"" --json number --jq length | grep -qx 0 || exit 0
+          gh issue list --state open --search 'in:title "MeshCore has changed"' --json number --jq length | grep -qx 0 || exit 0
           gh issue create --title "MeshCore has changed, and the board no longer fits" \
             --body "Merging or testing failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
