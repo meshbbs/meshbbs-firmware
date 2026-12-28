@@ -14,6 +14,7 @@
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/UTF8Helpers.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern "C" {
@@ -37,6 +38,7 @@ struct BbsPrefs {
   char name[32];
   char password[16];        // empty: nobody can log in as admin
   char guest_password[16];  // empty: everybody may log in
+  uint8_t save_minutes;     // how long changes may wait to be saved, where that matters
 };
 
 class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
@@ -57,7 +59,6 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   uint8_t _count = 0, _matches[BBS_PEOPLE];
   uint32_t _uses = 0;
 
-  mesh::MainBoard& _board;
   ReplyEchoGuard _echo;
   uint64_t _ms = 0;
   uint32_t _last_ms = 0, _ticked = 0, _rest = 0, _posts = 0, _replies = 0;
@@ -493,6 +494,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   }
 
 protected:
+  mesh::MainBoard& _board;
   // The other node in this radio, if somebody uses it to write to the board
   const mesh::Identity* _host = nullptr;
 
@@ -558,13 +560,20 @@ public:
       changed = set(prefs.name, sizeof(prefs.name), c + 9, reply, most);
     } else if (strcmp(c, "get name") == 0) {
       snprintf(reply, most, "> %s", prefs.name);
+    } else if (strncmp(c, "set save ", 9) == 0) {
+      int minutes = atoi(c + 9);
+      changed = minutes >= 0 && minutes <= 240 && c[9] >= '0' && c[9] <= '9';
+      if (changed) prefs.save_minutes = minutes;
+      snprintf(reply, most, changed ? "OK" : "Error, 0 to 240 minutes");
+    } else if (strcmp(c, "get save") == 0) {
+      snprintf(reply, most, "> %u", prefs.save_minutes);
     } else if (strcmp(c, "advert") == 0) {
       advertise();
       snprintf(reply, most, "OK - Advert sent");
     } else if (strcmp(c, "ver") == 0) {
       snprintf(reply, most, "MeshBBS");
     } else {
-      snprintf(reply, most, "The board knows: password, set guest.password, set name, advert, ver. The radio has its own admin page.");
+      snprintf(reply, most, "The board knows: password, set guest.password, set name, set save, advert, ver. The radio has its own admin page.");
     }
     if (changed) savePrefs();
   }

@@ -124,6 +124,7 @@ MyMesh the_mesh(bbs_radio.host, fast_rng, rtc_clock, tables, store);
 bool bbs_scope(mesh::Packet* asked, TransportKey& scope) { return the_mesh.scopeFor(asked, scope); }
 BbsStatus bbs_status() { return {bbs.isOn(), bbs.prefs.name, bbs.prefs.password}; }
 bool bbs_toggle() { return bbs.toggle(); }
+void bbs_save() { bbs.save(); }
 #else
 MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
 #endif

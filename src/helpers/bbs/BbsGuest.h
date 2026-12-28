@@ -23,18 +23,35 @@ public:
   typedef bool (*ScopeFor)(mesh::Packet* asked, TransportKey& scope);
 
 private:
-  static const uint8_t VERSION = 1;
+  static const uint8_t VERSION = 2;
+  static const uint8_t SAVE_MINUTES = 10, SAVE_CHANGES = 20;
+  static const uint16_t LOW_BATTERY = 3500;   // millivolts
   static constexpr const char* FILE_NAME = "/bbs_prefs";
 
   SharedRadio& _shared;
   FILESYSTEM* _fs = nullptr;
   ScopeFor _scope_for;
   bool _works = false;
-  uint32_t _checked = 0;
+  uint32_t _checked = 0, _saved = 0, _looked = 0;
   float _bw = 250;
   uint8_t _sf = 10;
 
   BbsStore _store;
+
+  // Not at once, but before anything gets lost: see BbsFiles.h
+  void saveInTime() {
+    if (!_store.unsaved()) {
+      _saved = millis();
+      return;
+    }
+    bool due = _store.unsaved() >= SAVE_CHANGES || millis() - _saved >= prefs.save_minutes * 60000u;
+    if (!due && millis() - _looked >= 10000) {
+      _looked = millis();
+      uint16_t mv = _board.getBattMilliVolts();
+      due = mv > 0 && mv < LOW_BATTERY;
+    }
+    if (due) _store.save();
+  }
 
   bool start() {
     if (!_works) _works = open();
@@ -98,6 +115,7 @@ public:
       while (self_id.pub_key[0] == 0x00 || self_id.pub_key[0] == 0xFF);   // reserved
       store.save("_bbs", self_id);
     }
+    prefs.save_minutes = SAVE_MINUTES;
     snprintf(prefs.name, sizeof(prefs.name), "MeshBBS %02X%02X", self_id.pub_key[0], self_id.pub_key[1]);
     loadPrefs();
     if (isOn() && !start()) _shared.setGuestOn(false);
@@ -111,7 +129,10 @@ public:
   bool turn(bool on) {
     if (on && !start()) return false;
     _shared.setGuestOn(on);
-    if (!on) _store.rest();
+    if (!on) {
+      _store.save();
+      _store.rest();
+    }
     savePrefs();
     return true;
   }
@@ -124,11 +145,15 @@ public:
     _sf = sf;
     BbsMesh::loop();
     if (!BbsMesh::hasPendingWork()) _store.rest();
+    saveInTime();
     if (millis() - _checked < 60000 || BbsMesh::hasPendingWork()) return;
     _checked = millis();
     // Tidying up takes a moment, and only happens once in a long while
     if ((_store.untidy() || !bbs_alive()) && !open()) turn(_works = false);
   }
+
+  /** \brief  The radio is about to restart or switch off. */
+  void save() { _store.save(); }
 
   /** \brief  The switch in a radio's own menu. The phone gets to know the board at once. */
   bool toggle() {

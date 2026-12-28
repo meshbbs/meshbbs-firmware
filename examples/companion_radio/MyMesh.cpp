@@ -1,4 +1,7 @@
 #include "MyMesh.h"
+#ifdef WITH_BBS
+  #include <helpers/bbs/BbsSwitch.h>
+#endif
 
 #include <Arduino.h> // needed for PlatformIO
 #ifdef ENABLE_WIFI_INTERFACE
@@ -1504,6 +1507,9 @@ void MyMesh::handleCmdFrame(size_t len) {
     if (dirty_contacts_expiry) { // is there are pending dirty contacts write needed?
       saveContacts();
     }
+#ifdef WITH_BBS
+    bbs_save();
+#endif
     board.reboot();
   } else if (cmd_frame[0] == CMD_GET_BATT_AND_STORAGE) {
     uint8_t reply[11];
@@ -2093,6 +2099,9 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
+#ifdef WITH_BBS
+  if (strcmp(command, "reboot") == 0 || strcmp(command, "poweroff") == 0 || strcmp(command, "shutdown") == 0) bbs_save();
+#endif
   if (strcmp(command, "reboot") == 0) {
     board.reboot(); // doesn't return
     return true;
@@ -2555,6 +2564,9 @@ void MyMesh::checkCLIRescueCmd() {
       }
 
     } else if (strcmp(cli_command, "reboot") == 0) {
+#ifdef WITH_BBS
+      bbs_save();
+#endif
       board.reboot();  // doesn't return
     } else {
       Serial.println("  Error: unknown command");

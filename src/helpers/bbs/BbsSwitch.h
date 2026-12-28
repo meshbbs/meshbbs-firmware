@@ -8,5 +8,7 @@ struct BbsStatus {
   const char* password;
 };
 BbsStatus bbs_status();
+/** \brief  The radio is about to restart or switch off. */
+void bbs_save();
 /** \returns  false if there is no place for the messages. */
 bool bbs_toggle();

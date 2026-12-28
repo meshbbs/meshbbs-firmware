@@ -20,6 +20,10 @@ uint32_t bbs_disk_write(uint32_t disk, uint32_t at, const uint8_t* from, uint32_
 
 // 0 is the log, 1 the new one while tidying up
 static File* bbs_files[2];
+// Changes that a power cut would undo. Each time a file is saved, LittleFS erases
+// one of the same two blocks, which MeshCore's contacts depend on too, and a flash
+// chip only takes so much of that. So changes are saved together.
+static uint32_t bbs_unsaved = 0;
 
 uint32_t bbs_disk_read(uint32_t disk, uint32_t at, uint8_t* to, uint32_t len) {
   File* f = bbs_files[disk & 1];
@@ -30,10 +34,18 @@ uint32_t bbs_disk_read(uint32_t disk, uint32_t at, uint8_t* to, uint32_t len) {
 
 uint32_t bbs_disk_write(uint32_t disk, uint32_t at, const uint8_t* from, uint32_t len) {
   File* f = bbs_files[disk & 1];
-  if (!f || !f->seek(at)) return 0;
+  if (!f) return 0;
+  bool deletes = at < f->size();
+  if (!f->seek(at)) return 0;
   uint32_t n = f->write(from, len);
-  // A new log only counts once it is complete
-  if (disk == 0) f->flush();
+  if (disk == 0) {
+    bbs_unsaved++;
+    // Deleted means now
+    if (deletes) {
+      f->flush();
+      bbs_unsaved = 0;
+    }
+  }
   return n;
 }
 
@@ -53,6 +65,7 @@ class BbsStore {
     bbs_files[i]->close();
     delete bbs_files[i];
     bbs_files[i] = nullptr;
+    if (i == 0) bbs_unsaved = 0;
   }
 
   // The old log is there until the new one is complete
@@ -85,4 +98,10 @@ public:
   }
   bool untidy() { return !_gave_up && bbs_log_size() > BBS_LOG_BYTES; }
   void rest() { }
+  /** \brief  How many changes a power cut would undo. */
+  uint32_t unsaved() const { return bbs_unsaved; }
+  void save() {
+    if (bbs_unsaved && bbs_files[0]) bbs_files[0]->flush();
+    bbs_unsaved = 0;
+  }
 };

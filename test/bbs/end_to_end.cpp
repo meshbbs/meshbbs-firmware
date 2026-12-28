@@ -38,7 +38,8 @@ struct Rng : mesh::RNG {
   void random(uint8_t* to, size_t n) override { while (n--) { x = x * 1103515245 + 12345; *to++ = x >> 16; } }
 };
 struct Board : mesh::MainBoard {
-  uint16_t getBattMilliVolts() override { return 3900; }
+  uint16_t battery = 3900;
+  uint16_t getBattMilliVolts() override { return battery; }
   const char* getManufacturerName() const override { return "simulated"; }
   void reboot() override { }
   uint8_t getStartupReason() const override { return 0; }
@@ -283,6 +284,8 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.manage(owner, "set guest.password friends") == "OK");
 
   // The power goes, and comes back
+  w.pass(601000);
+  files.powerCut();
   mesh::Identity key = board->self_id;
   int writes = files.writes;
   board.reset();
@@ -294,6 +297,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.logIn(owner, "other") == 3);
   CHECK(has(w.ask(owner, "H"), ".AD"));
   CHECK(board->order("off") == "OK, off");
+  files.powerCut();
   board.reset();
   board.reset(new TheBoard(radio));
   CHECK(!board->isOn());
@@ -380,11 +384,14 @@ static void fromTheMenu() {
   // More than fits: the oldest go, the newest stay
   for (int i = 1; i <= 150; i++) CHECK(has(w.ask(owner, "E " + string(80, 'x') + " number " + std::to_string(i)), "Posted"));
   w.pass(70000);
+  // Not once for every message
+  CHECK(files.saves["/bbs.log"] <= 12);
   size_t size = files.all["/bbs.log"].size();
   CHECK(size > BBS_LOG_BYTES / 2 && size <= BBS_LOG_BYTES + 1000 && !files.exists("/bbs.new"));
   CHECK(has(w.ask(owner, "R"), "number 150") && !has(w.ask(owner, "R 1"), "number 1"));
   CHECK(has(w.ask(owner, "H"), ".AD"));
   // The power goes between the last two steps of tidying up
+  bbs_files[0]->close();
   files.rename("/bbs.log", "/bbs.new");
   string password = board->prefs.password;
   board.reset();
@@ -394,6 +401,37 @@ static void fromTheMenu() {
 
   CHECK(board->toggle() && !board->isOn());
   CHECK(board->toggle() && password == board->prefs.password);
+
+  // A power cut only undoes the last minutes, and nothing if somebody saw it coming
+  auto cut = [&](const char* text) {
+    files.powerCut();
+    BbsStore again;
+    again.use(&files);
+    CHECK(again.open(9));
+    w.pass(3000);
+    return has(w.ask(owner, "R"), text);
+  };
+  CHECK(w.logIn(owner, password.c_str()) == 3);
+  auto post = [&](const char* text) { CHECK(has(w.ask(owner, string("E ") + text), "Posted")); };
+  w.pass(601000);
+  post("too late");
+  CHECK(!cut("too late"));
+  post("in time");
+  w.pass(601000);
+  CHECK(cut("in time"));
+  post("low battery");
+  the_board.battery = 3400;
+  w.pass(11000);
+  CHECK(cut("low battery"));
+  the_board.battery = 3900;
+  post("switched off");
+  board->save();
+  CHECK(cut("switched off"));
+  CHECK(w.manage(owner, "set save 0") == "OK");
+  post("at once");
+  CHECK(cut("at once"));
+  CHECK(w.manage(owner, "set save 999") != "OK" && w.manage(owner, "get save") == "> 0");
+  w.pass(700000);
   CHECK(mine.sent == 0);   // all of this without a single transmission
 }
 #else
