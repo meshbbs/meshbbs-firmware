@@ -3,6 +3,12 @@
 #include <helpers/BaseChatMesh.h>
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/StaticPoolPacketManager.h>
+// Count how often the board is woken up
+static int woken = 0;
+extern "C" uint32_t bbs_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet);
+static uint32_t real_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet) { woken++; return bbs_tick(ms, unix_time, quiet); }
+#define bbs_tick(...) real_tick(__VA_ARGS__)
+#define BBS_TICK_DECLARED
 #include <helpers/bbs/BbsGuest.h>
 #include <helpers/bbs/BbsScope.h>
 #include <Ed25519.h>
@@ -286,8 +292,10 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
 static void quiet(World& w, int& sent) {
   w.pass(60000);
   int before = sent;
+  woken = 0;
   w.pass(1800000);
   CHECK(sent == before);
+  CHECK(woken >= 29 && woken <= 40);   // once a minute
 }
 
 static void inAHandheld(bool far, bool region = false) {

@@ -111,7 +111,7 @@ public:
     _bw = bw_khz;
     _sf = sf;
     BbsMesh::loop();
-    if (millis() - _checked < 1000 || BbsMesh::hasPendingWork()) return;
+    if (millis() - _checked < 60000 || BbsMesh::hasPendingWork()) return;
     _checked = millis();
     // Tidying up takes a moment, and only happens once in a long while
     if ((bbs_untidy() || !bbs_alive()) && !open()) turn(_works = false);

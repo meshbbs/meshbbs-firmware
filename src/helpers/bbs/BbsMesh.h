@@ -19,7 +19,11 @@ extern "C" {
 uint8_t* bbs_input();
 const uint8_t* bbs_output();
 uint32_t bbs_receive(uint32_t len, uint64_t ms, uint32_t unix_time);
+#ifndef BBS_TICK_DECLARED
 uint32_t bbs_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet);
+#endif
+/// How long the board can be left alone after that, in milliseconds.
+uint32_t bbs_wait();
 /// Somebody logged in. Has to come before what they write.
 void bbs_login(const uint8_t* key, uint32_t owner);
 }
@@ -55,13 +59,14 @@ class BbsMesh : public mesh::Mesh {
   mesh::MainBoard& _board;
   ReplyEchoGuard _echo;
   uint64_t _ms = 0;
-  uint32_t _last_ms = 0, _ticked = 0, _posts = 0, _replies = 0;
+  uint32_t _last_ms = 0, _ticked = 0, _rest = 0, _posts = 0, _replies = 0;
   // What the board is waiting for: receipts of its latest message
   uint32_t _acks[4] = {};
   uint8_t _next_ack = 0;
   // For the board, which is slower than the radio. Handled in loop(), where
   // there is still enough of the stack left.
   struct Frame { uint8_t len, data[FRAME]; } _msgs[FRAMES], _news[FRAMES];
+  bool _knock = false;   // a message came that the board doesn't know about
   uint8_t _msg_first = 0, _msg_count = 0, _news_first = 0, _news_count = 0;
 
   static bool push(Frame* q, uint8_t first, uint8_t& count, const Frame& f) {
@@ -144,6 +149,7 @@ class BbsMesh : public mesh::Mesh {
     in[1] = len;
     in[2] = 0;
     memcpy(in + 3, data, len);
+    _rest = 0;   // there may be something to do now
     obey(bbs_receive(len + 3, _ms, getRTCClock()->getCurrentTime()));
   }
   void done() { uint8_t ok = 0; tell(&ok, 1); }
@@ -369,6 +375,7 @@ class BbsMesh : public mesh::Mesh {
         p.last_message = when - 1;
         return;
       }
+      _knock = true;
       if (!again) _posts++;
       uint32_t ack;
       mesh::Utils::sha256((uint8_t*)&ack, 4, data, 5 + n, p.id.pub_key, PUB_KEY_SIZE);
@@ -511,7 +518,7 @@ public:
   }
 
   /** \brief  True while something still has to be done, so not a good time to sleep. */
-  bool hasPendingWork() const { return _command_len > 0 || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0; }
+  bool hasPendingWork() const { return _command_len > 0 || _knock || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0; }
 
   void loop() {
     mesh::Mesh::loop();
@@ -525,18 +532,19 @@ public:
     _last_ms = ms;
     if (_command_len > 0) {
       perform();
+    } else if (_knock) {
+      _knock = false;
+      uint8_t waiting = 0x83;
+      tell(&waiting, 1);
     } else if (_news_count > 0) {
       Frame& f = _news[_news_first];
       _news_first = (_news_first + 1) % FRAMES;
       _news_count--;
       tell(f.data, f.len);
-    } else if (_msg_count > 0 && ms - _ticked >= 20) {
-      _ticked = ms;
-      uint8_t waiting = 0x83;
-      tell(&waiting, 1);
-    } else if (ms - _ticked >= 100) {
+    } else if (ms - _ticked >= _rest) {
       _ticked = ms;
       obey(bbs_tick(_ms, getRTCClock()->getCurrentTime(), 1));
+      _rest = bbs_wait();
     }
   }
 
