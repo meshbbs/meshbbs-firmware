@@ -1,0 +1,482 @@
+// The bulletin board as a node of its own, next to MeshCore's.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// To the apps this is a room server: people log in, write to it, and whoever
+// knows the admin password manages it. The board itself is the Rust library
+// from MeshBBS. It speaks the language of companion apps, so this translates.
+#pragma once
+
+#include <Mesh.h>
+#include <helpers/AdvertDataHelpers.h>
+#include <helpers/ReplyEchoGuard.h>
+#include <helpers/TxtDataHelpers.h>
+#include <helpers/UTF8Helpers.h>
+#include <stdio.h>
+#include <string.h>
+
+extern "C" {
+uint8_t* bbs_input();
+const uint8_t* bbs_output();
+uint32_t bbs_receive(uint32_t len, uint64_t ms, uint32_t unix_time);
+uint32_t bbs_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet);
+/// This person proved to be the owner, or no longer is.
+void bbs_owner(const uint8_t* key, uint32_t is);
+}
+
+#ifndef BBS_PEOPLE
+  #define BBS_PEOPLE  24    // logged in at the same time
+#endif
+
+struct BbsPrefs {
+  char name[32];
+  char password[16];        // empty: nobody can log in as admin
+  char guest_password[16];  // empty: everybody may log in
+};
+
+class BbsMesh : public mesh::Mesh {
+  static const uint8_t NO_PATH = 0xFF, FRAME = 176, FRAMES = 6;
+  static const uint8_t LOGIN_OK = 0, GET_STATUS = 1, KEEP_ALIVE = 2;   // see simple_room_server
+  static const uint8_t MEMBER = 2, ADMIN = 3;                          // see ClientACL.h
+  static const uint32_t REPLY_DELAY = 300, ACK_DELAY = 200;
+
+  struct Person {
+    mesh::Identity id;
+    uint8_t secret[PUB_KEY_SIZE];
+    uint8_t role, path_len, path[MAX_PATH_SIZE], hash_size;
+    uint32_t last_message, last_request, used;
+  } _people[BBS_PEOPLE];
+  uint8_t _count = 0, _matches[BBS_PEOPLE];
+  uint32_t _uses = 0;
+
+  mesh::MainBoard& _board;
+  ReplyEchoGuard _echo;
+  uint64_t _ms = 0;
+  uint32_t _last_ms = 0, _ticked = 0, _posts = 0, _replies = 0;
+  // What the board is waiting for: receipts of its latest message
+  uint32_t _acks[4] = {};
+  uint8_t _next_ack = 0;
+  // For the board, which is slower than the radio. Handled in loop(), where
+  // there is still enough of the stack left.
+  struct Frame { uint8_t len, data[FRAME]; } _msgs[FRAMES], _news[FRAMES];
+  uint8_t _msg_first = 0, _msg_count = 0, _news_first = 0, _news_count = 0;
+
+  static bool push(Frame* q, uint8_t first, uint8_t& count, const Frame& f) {
+    if (count == FRAMES) return false;
+    q[(first + count++) % FRAMES] = f;
+    return true;
+  }
+
+  Person* find(const uint8_t* key, int len) {
+    for (int i = 0; i < _count; i++) {
+      if (memcmp(_people[i].id.pub_key, key, len) == 0) return &_people[i];
+    }
+    return nullptr;
+  }
+
+  // Whoever was quiet the longest makes room, admins last
+  Person* add(const mesh::Identity& id) {
+    Person* p = find(id.pub_key, PUB_KEY_SIZE);
+    if (p) return p;
+    if (_count < BBS_PEOPLE) {
+      p = &_people[_count++];
+    } else {
+      p = &_people[0];
+      for (Person& o : _people) {
+        bool admin = o.role == ADMIN, was = p->role == ADMIN;
+        if (admin != was ? was : o.used < p->used) p = &o;
+      }
+    }
+    memset((void*)p, 0, sizeof(*p));
+    p->id = id;
+    p->path_len = NO_PATH;
+    p->hash_size = 1;
+    return p;
+  }
+
+  void deliver(Person& to, mesh::Packet* pkt, uint32_t delay) {
+    if (!pkt) return;
+    if (to.path_len == NO_PATH) floodTo(pkt, delay, to.hash_size);
+    else sendDirect(pkt, to.path, to.path_len, delay);
+  }
+
+  // The answer to something that came by flood also says which way it took
+  void answer(Person& to, mesh::Packet* asked, const uint8_t* data, size_t len) {
+    if (asked->isRouteFlood()) {
+      mesh::Packet* p = createPathReturn(to.id, to.secret, asked->path, asked->path_len, PAYLOAD_TYPE_RESPONSE, data, len);
+      if (p) floodTo(p, REPLY_DELAY, to.hash_size);
+    } else {
+      deliver(to, createDatagram(PAYLOAD_TYPE_RESPONSE, to.id, to.secret, data, len), REPLY_DELAY);
+    }
+  }
+
+  // Between the board and this radio
+
+  void tell(const uint8_t* data, uint8_t len) {
+    uint8_t* in = bbs_input();
+    in[0] = '>';
+    in[1] = len;
+    in[2] = 0;
+    memcpy(in + 3, data, len);
+    obey(bbs_receive(len + 3, _ms, getRTCClock()->getCurrentTime()));
+  }
+  void done() { uint8_t ok = 0; tell(&ok, 1); }
+
+  // One command at a time, which the board waits for
+  void obey(uint32_t len) {
+    if (len < 4) return;
+    const uint8_t* out = bbs_output();
+    uint8_t c[FRAME + 1];
+    uint8_t n = out[1];
+    if (n > FRAME || n + 3u > len) return;
+    memcpy(c, out + 3, n);
+    c[n] = 0;
+    _command_len = n;
+    memcpy(_command, c, n + 1);
+  }
+  uint8_t _command[FRAME + 1], _command_len = 0;
+
+  void perform() {
+    uint8_t n = _command_len;
+    _command_len = 0;
+    switch (_command[0]) {
+      case 1: {   // who and what is this radio
+        uint8_t f[58] = {5};
+        uint32_t bw;
+        uint8_t sf;
+        radioSettings(bw, sf);
+        memcpy(f + 4, self_id.pub_key, PUB_KEY_SIZE);
+        memcpy(f + 52, &bw, 4);
+        f[56] = sf;
+        tell(f, sizeof(f));
+        break;
+      }
+      case 2: say(n); break;
+      case 4: {   // everybody known: whoever is logged in
+        uint8_t f[36] = {2};
+        tell(f, 5);
+        for (int i = 0; i < _count; i++) {
+          f[0] = 3;
+          memcpy(f + 1, _people[i].id.pub_key, PUB_KEY_SIZE);
+          f[33] = ADV_TYPE_CHAT;
+          f[34] = _people[i].role == ADMIN;
+          tell(f, sizeof(f));
+        }
+        f[0] = 4;
+        tell(f, 5);
+        break;
+      }
+      case 7: advertise(); done(); break;
+      case 10:    // the next message, or that there is none
+        if (_msg_count > 0) {
+          Frame& f = _msgs[_msg_first];
+          _msg_first = (_msg_first + 1) % FRAMES;
+          _msg_count--;
+          tell(f.data, f.len);
+        } else {
+          uint8_t none = 10;
+          tell(&none, 1);
+        }
+        break;
+      case 13: {  // the way to this person doesn't work
+        Person* p = n >= 33 ? find(_command + 1, PUB_KEY_SIZE) : nullptr;
+        if (p) p->path_len = NO_PATH;
+        done();
+        break;
+      }
+      default: done();
+    }
+  }
+
+  // Command layout: 2, type, attempt, time (4), key prefix (6), text
+  void say(uint8_t n) {
+    Person* to = n > 13 ? find(_command + 7, 6) : nullptr;
+    size_t text = n > 13 ? n - 13 : 0;
+    uint8_t d[9 + FRAME];
+    memcpy(d, _command + 3, 4);
+    d[4] = TXT_TYPE_SIGNED_PLAIN << 2 | (_command[2] & 3);
+    memcpy(d + 5, self_id.pub_key, 4);   // who wrote it: the board
+    memcpy(d + 9, _command + 13, text);
+    mesh::Packet* pkt = to ? createDatagram(PAYLOAD_TYPE_TXT_MSG, to->id, to->secret, d, 9 + text) : nullptr;
+    if (!pkt) {
+      uint8_t failed[2] = {1, 2};
+      tell(failed, 2);
+      return;
+    }
+    uint32_t& ack = _acks[_next_ack++ % 4];
+    mesh::Utils::sha256((uint8_t*)&ack, 4, d, 9 + text, to->id.pub_key, PUB_KEY_SIZE);
+    uint32_t air = _radio->getEstAirtimeFor(pkt->getRawLength());
+    bool flood = to->path_len == NO_PATH;
+    uint32_t wait = flood ? 500 + 16 * air : 500 + (6 * air + 250) * ((to->path_len & 63) + 1);
+    uint8_t f[10] = {6, flood};
+    memcpy(f + 2, &ack, 4);
+    memcpy(f + 6, &wait, 4);
+    deliver(*to, pkt, 0);
+    _replies++;
+    tell(f, sizeof(f));
+  }
+
+  bool received(const uint8_t* ack) {
+    for (uint32_t& a : _acks) {
+      if (a == 0 || memcmp(&a, ack, 4) != 0) continue;
+      a = 0;
+      Frame f = {5, {0x82}};
+      memcpy(f.data + 1, ack, 4);
+      // This one may not get lost
+      if (!push(_news, _news_first, _news_count, f)) _news[_news_first] = f;
+      return true;
+    }
+    return false;
+  }
+
+  // From the mesh
+
+  int searchPeersByHash(const uint8_t* hash) override {
+    int n = 0;
+    for (int i = 0; i < _count; i++) {
+      if (_people[i].id.isHashMatch(hash)) _matches[n++] = i;
+    }
+    return n;
+  }
+  void getPeerSharedSecret(uint8_t* to, int i) override { memcpy(to, _people[_matches[i]].secret, PUB_KEY_SIZE); }
+
+  void onAnonDataRecv(mesh::Packet* pkt, const uint8_t* secret, const mesh::Identity& sender, uint8_t* data, size_t len) override {
+    if (pkt->getPayloadType() != PAYLOAD_TYPE_ANON_REQ || len < 9) return;
+    data[len] = 0;
+    uint32_t when;
+    memcpy(&when, data, 4);
+    const char* password = (const char*)data + 8;
+    Person* p = find(sender.pub_key, PUB_KEY_SIZE);
+    uint8_t role;
+    if (prefs.password[0] && strcmp(password, prefs.password) == 0) role = ADMIN;
+    else if (!password[0] && p) role = p->role;
+    else if (strcmp(password, prefs.guest_password) == 0) role = MEMBER;
+    else return;   // as MeshCore does: no answer
+    if (p && when <= p->last_request) return;   // an old one, played again
+    p = add(sender);
+    memcpy(p->secret, secret, PUB_KEY_SIZE);
+    p->role = role;
+    p->last_request = when;
+    p->used = ++_uses;
+    p->hash_size = pkt->getPathHashSize();
+    if (pkt->isRouteFlood()) p->path_len = NO_PATH;
+    bbs_owner(p->id.pub_key, role == ADMIN);
+
+    uint8_t r[13] = {};
+    uint32_t now = getRTCClock()->getCurrentTimeUnique();
+    memcpy(r, &now, 4);
+    r[4] = LOGIN_OK;
+    r[6] = role == ADMIN;
+    r[7] = role;
+    getRNG()->random(r + 8, 4);
+    r[12] = 1;
+    answer(*p, pkt, r, sizeof(r));
+  }
+
+  void onPeerDataRecv(mesh::Packet* pkt, uint8_t type, int i, const uint8_t*, uint8_t* data, size_t len) override {
+    Person& p = _people[_matches[i]];
+    uint32_t when;
+    memcpy(&when, data, 4);
+    data[len] = 0;
+    if (type == PAYLOAD_TYPE_TXT_MSG && len > 5) {
+      onText(pkt, p, when, data, len);
+    } else if (type == PAYLOAD_TYPE_REQ && len >= 5 && when > p.last_request) {
+      p.last_request = when;
+      p.used = ++_uses;
+      if (data[4] == GET_STATUS) {
+        uint8_t r[4 + sizeof(Stats)];
+        memcpy(r, &when, 4);
+        Stats s = stats();
+        memcpy(r + 4, &s, sizeof(s));
+        answer(p, pkt, r, sizeof(r));
+      } else if (data[4] == KEEP_ALIVE && pkt->isRouteDirect() && p.path_len != NO_PATH) {
+        if (len < 9) memset(data + 5, 0, 4);
+        uint32_t ack;
+        mesh::Utils::sha256((uint8_t*)&ack, 4, data, 9, p.id.pub_key, PUB_KEY_SIZE);
+        mesh::Packet* a = createAck(ack);
+        if (a) {
+          a->payload[a->payload_len++] = 0;   // nothing waiting
+          sendDirect(a, p.path, p.path_len, REPLY_DELAY);
+        }
+      }
+    }
+  }
+
+  void onText(mesh::Packet* pkt, Person& p, uint32_t when, uint8_t* data, size_t len) {
+    uint8_t kind = data[4] >> 2;
+    char* text = (char*)data + 5;
+    size_t n = strlen(text);
+    if (when < p.last_message || !mesh::isValidUtf8TextAndPadding(data + 5, len - 5) || _echo.matches(data, 5 + n)) return;
+    bool again = when == p.last_message;
+    p.last_message = when;
+    p.used = ++_uses;
+    if (kind == TXT_TYPE_PLAIN) {
+      Frame f = {(uint8_t)(16 + (n < FRAME - 16u ? n : FRAME - 16u)), {16}};
+      memcpy(f.data + 4, p.id.pub_key, 6);
+      f.data[10] = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+      memcpy(f.data + 12, &when, 4);
+      memcpy(f.data + 16, text, f.len - 16);
+      // Without a receipt the app tries again, so only what is kept gets one
+      if (!again && !push(_msgs, _msg_first, _msg_count, f)) {
+        p.last_message = when - 1;
+        return;
+      }
+      if (!again) _posts++;
+      uint32_t ack;
+      mesh::Utils::sha256((uint8_t*)&ack, 4, data, 5 + n, p.id.pub_key, PUB_KEY_SIZE);
+      deliver(p, createAck(ack), ACK_DELAY);
+    } else if ((kind == TXT_TYPE_CLI_DATA || kind == TXT_TYPE_CLI_COMMAND) && p.role == ADMIN && !again) {
+      uint8_t r[5 + 160] = {};
+      manage(text, (char*)r + 5, sizeof(r) - 5);
+      if (!r[5]) return;
+      uint32_t now = getRTCClock()->getCurrentTimeUnique();
+      if (now == when) now++;
+      memcpy(r, &now, 4);
+      r[4] = TXT_TYPE_CLI_DATA << 2;
+      size_t all = 5 + strlen((char*)r + 5);
+      _echo.note(r, all);
+      deliver(p, createDatagram(PAYLOAD_TYPE_TXT_MSG, p.id, p.secret, r, all), REPLY_DELAY);
+    }
+  }
+
+  bool onPeerPathRecv(mesh::Packet*, int i, const uint8_t*, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override {
+    Person& p = _people[_matches[i]];
+    p.path_len = mesh::Packet::copyPath(p.path, path, path_len);
+    if (extra_type == PAYLOAD_TYPE_ACK && extra_len >= 4) received(extra);
+    return false;
+  }
+
+  void onAckRecv(mesh::Packet* pkt, uint32_t ack) override {
+    if (received((uint8_t*)&ack)) pkt->markDoNotRetransmit();
+  }
+
+  // For the statistics: only what goes through the network, never what it says
+  void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) override {
+    Frame f = {(uint8_t)(len + 3 < FRAME ? len + 3 : FRAME), {0x88, (uint8_t)(int8_t)(snr * 4), (uint8_t)(int8_t)rssi}};
+    memcpy(f.data + 3, raw, f.len - 3);
+    push(_news, _news_first, _news_count, f);
+  }
+
+  // Same layout as simple_room_server, which the apps know
+  struct Stats {
+    uint16_t batt_milli_volts, curr_tx_queue_len;
+    int16_t noise_floor, last_rssi;
+    uint32_t n_packets_recv, n_packets_sent, total_air_time_secs, total_up_time_secs;
+    uint32_t n_sent_flood, n_sent_direct, n_recv_flood, n_recv_direct;
+    uint16_t err_events;
+    int16_t last_snr;
+    uint16_t n_direct_dups, n_flood_dups, n_posted, n_post_push;
+  };
+  Stats stats() const {
+    Stats s = {};
+    s.batt_milli_volts = _board.getBattMilliVolts();
+    s.curr_tx_queue_len = _mgr->getOutboundTotal();
+    s.noise_floor = _radio->getNoiseFloor();
+    s.last_rssi = _radio->getLastRSSI();
+    s.n_recv_flood = getNumRecvFlood();
+    s.n_recv_direct = getNumRecvDirect();
+    s.n_packets_recv = s.n_recv_flood + s.n_recv_direct;
+    s.n_sent_flood = getNumSentFlood();
+    s.n_sent_direct = getNumSentDirect();
+    s.n_packets_sent = s.n_sent_flood + s.n_sent_direct;
+    s.total_air_time_secs = getTotalAirTime() / 1000;
+    s.total_up_time_secs = _ms / 1000;
+    s.err_events = _err_flags;
+    s.last_snr = _radio->getLastSNR() * 4;
+    s.n_posted = _posts;
+    s.n_post_push = _replies;
+    return s;
+  }
+
+  static bool set(char* to, size_t room, const char* value, char* reply, size_t most) {
+    bool fits = strlen(value) < room;
+    if (fits) strcpy(to, value);
+    snprintf(reply, most, fits ? "OK" : "Error, at most %u letters", (unsigned)room - 1);
+    return fits;
+  }
+
+protected:
+  /** \brief  Sends to everybody. Override to stay within the host's region. */
+  virtual void floodTo(mesh::Packet* pkt, uint32_t delay, uint8_t hash_size) { sendFlood(pkt, delay, hash_size); }
+  /** \brief  Bandwidth in Hz and spreading factor, to know what a message costs. */
+  virtual void radioSettings(uint32_t& bw, uint8_t& sf) = 0;
+  /** \brief  `prefs` changed: keep them. */
+  virtual void savePrefs() = 0;
+
+public:
+  BbsPrefs prefs = {};
+
+  BbsMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::PacketManager& mgr, mesh::MeshTables& tables)
+    : mesh::Mesh(radio, ms, rng, rtc, mgr, tables), _board(board) { }
+
+  /** \brief  Announces the board to everybody in reach. Only when somebody asks for it. */
+  void advertise() {
+    uint8_t d[MAX_ADVERT_DATA_SIZE];
+    AdvertDataBuilder b(ADV_TYPE_ROOM, prefs.name);
+    uint8_t n = b.encodeTo(d);
+    mesh::Packet* pkt = createAdvert(self_id, d, n);
+    if (pkt) floodTo(pkt, 0, 1);
+  }
+
+  /** \brief  What an admin can type in the app, or the owner on the radio itself. */
+  void manage(const char* c, char* reply, size_t most) {
+    // Apps may put "xx|" in front, and want it back
+    if (strlen(c) > 3 && c[2] == '|') {
+      memcpy(reply, c, 3);
+      reply += 3;
+      most -= 3;
+      c += 3;
+    }
+    while (*c == ' ') c++;
+    bool changed = false;
+    if (strncmp(c, "password ", 9) == 0 && c[9]) {
+      changed = set(prefs.password, sizeof(prefs.password), c + 9, reply, most);
+      // Whoever came in with the old one is a member from now on
+      for (int i = 0; changed && i < _count; i++) {
+        if (_people[i].role != ADMIN) continue;
+        _people[i].role = MEMBER;
+        bbs_owner(_people[i].id.pub_key, 0);
+      }
+    } else if (strncmp(c, "set guest.password", 18) == 0 && (c[18] == ' ' || !c[18])) {
+      changed = set(prefs.guest_password, sizeof(prefs.guest_password), c[18] ? c + 19 : "", reply, most);
+    } else if (strcmp(c, "get guest.password") == 0) {
+      snprintf(reply, most, "> %s", prefs.guest_password);
+    } else if (strncmp(c, "set name ", 9) == 0 && c[9]) {
+      changed = set(prefs.name, sizeof(prefs.name), c + 9, reply, most);
+    } else if (strcmp(c, "get name") == 0) {
+      snprintf(reply, most, "> %s", prefs.name);
+    } else if (strcmp(c, "advert") == 0) {
+      advertise();
+      snprintf(reply, most, "OK - Advert sent");
+    } else if (strcmp(c, "ver") == 0) {
+      snprintf(reply, most, "MeshBBS");
+    } else {
+      snprintf(reply, most, "The board knows: password, set guest.password, set name, advert, ver. The radio has its own admin page.");
+    }
+    if (changed) savePrefs();
+  }
+
+  void loop() {
+    mesh::Mesh::loop();
+    uint32_t ms = _ms_now();
+    _ms += ms - _last_ms;
+    _last_ms = ms;
+    if (_command_len > 0) {
+      perform();
+    } else if (_news_count > 0) {
+      Frame& f = _news[_news_first];
+      _news_first = (_news_first + 1) % FRAMES;
+      _news_count--;
+      tell(f.data, f.len);
+    } else if (_msg_count > 0 && ms - _ticked >= 20) {
+      _ticked = ms;
+      uint8_t waiting = 0x83;
+      tell(&waiting, 1);
+    } else if (ms - _ticked >= 100) {
+      _ticked = ms;
+      obey(bbs_tick(_ms, getRTCClock()->getCurrentTime(), 1));
+    }
+  }
+
+private:
+  uint32_t _ms_now() { return futureMillis(0); }
+};

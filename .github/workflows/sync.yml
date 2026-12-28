@@ -51,6 +51,15 @@ jobs:
           python-version: "3.13"
       - if: steps.merge.outputs.theirs
         run: pip install platformio==6.2.0 && pio test -e native
+      - if: steps.merge.outputs.theirs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: meshbbs/meshbbs-nano
+          ref: nrf52
+          path: .board
+          persist-credentials: false
+      - if: steps.merge.outputs.theirs
+        run: test/bbs/run.sh .board/board
 
   # Merges exactly what was tested, and runs nothing of it
   push:

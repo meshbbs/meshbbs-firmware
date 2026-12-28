@@ -1,0 +1,300 @@
+// The real board in real MeshCore nodes, with simulated radios and time.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include <helpers/BaseChatMesh.h>
+#include <helpers/SimpleMeshTables.h>
+#include <helpers/StaticPoolPacketManager.h>
+#include <helpers/bbs/BbsMesh.h>
+#include <helpers/bbs/SharedRadio.h>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+using std::string;
+
+void StrHelper::strncpy(char* to, const char* from, size_t n) { snprintf(to, n, "%s", from); }
+
+static int bad = 0;
+#define CHECK(x) do { if (!(x)) { bad++; std::cout << "  line " << __LINE__ << ": " #x "\n"; } } while (0)
+
+static unsigned long now_ms = 1000;
+struct Millis : mesh::MillisecondClock { unsigned long getMillis() override { return now_ms; } } millis_clock;
+struct Rtc : mesh::RTCClock {
+  uint32_t getCurrentTime() override { return 1790000000 + now_ms / 1000; }
+  void setCurrentTime(uint32_t) override { }
+};
+struct Rng : mesh::RNG {
+  uint32_t x;
+  explicit Rng(uint32_t seed) : x(seed) { }
+  void random(uint8_t* to, size_t n) override { while (n--) { x = x * 1103515245 + 12345; *to++ = x >> 16; } }
+};
+struct Board : mesh::MainBoard {
+  uint16_t getBattMilliVolts() override { return 3900; }
+  const char* getManufacturerName() const override { return "simulated"; }
+  void reboot() override { }
+  uint8_t getStartupReason() const override { return 0; }
+} the_board;
+
+// The board's flash chip
+static std::vector<uint8_t> flash(2 << 20, 0xFF);
+extern "C" {
+uint32_t bbs_open(uint32_t seed);
+uint32_t bbs_chip_size() { return flash.size(); }
+uint32_t bbs_chip_read(uint32_t at, uint8_t* to, uint32_t n) { memcpy(to, &flash[at], n); return 1; }
+uint32_t bbs_chip_write(uint32_t at, const uint8_t* from, uint32_t n) { while (n--) flash[at++] &= *from++; return 1; }
+uint32_t bbs_chip_erase(uint32_t at) { memset(&flash[at], 0xFF, 4096); return 1; }
+}
+
+// Everybody in reach hears a packet once it is through, unless two overlapped
+struct Air;
+struct Chip : mesh::Radio {
+  Air& air;
+  std::vector<Chip*> near;
+  std::vector<string> in;
+  string out;
+  unsigned long until = 0, busy_until = 0;
+  int sent = 0, mistakes = 0;
+  bool sending = false, deaf = false;
+  explicit Chip(Air& a);
+  uint32_t getEstAirtimeFor(int len) override { return 30 + len * 3; }
+  float packetScore(float, int) override { return 1; }
+  int recvRaw(uint8_t* to, int) override {
+    if (sending || in.empty()) return 0;
+    string p = in.front();
+    in.erase(in.begin());
+    memcpy(to, p.data(), p.size());
+    return p.size();
+  }
+  bool startSendRaw(const uint8_t* b, int len) override {
+    if (sending) mistakes++;
+    out.assign((const char*)b, len);
+    sending = true;
+    sent++;
+    until = now_ms + getEstAirtimeFor(len);
+    for (Chip* c : near) c->busy_until = std::max(c->busy_until, until);
+    return true;
+  }
+  bool isSendComplete() override { return sending && now_ms >= until; }
+  void onSendFinished() override {
+    if (sending) for (Chip* c : near) if (!c->deaf && !c->sending) c->in.push_back(out);
+    sending = false;
+  }
+  bool isInRecvMode() const override { return !sending; }
+  bool isReceiving() override { return now_ms < busy_until; }
+  float getLastSNR() const override { return 8; }
+  float getLastRSSI() const override { return -80; }
+};
+struct Air { std::vector<Chip*> chips; };
+Chip::Chip(Air& a) : air(a) { a.chips.push_back(this); }
+static void inReach(Chip& a, Chip& b) { a.near.push_back(&b); b.near.push_back(&a); }
+
+struct Parts {
+  Rtc rtc;
+  Rng rng;
+  StaticPoolPacketManager pool{16};
+  SimpleMeshTables tables;
+  explicit Parts(uint32_t seed) : rng(seed) { }
+};
+
+// A person with MeshCore's companion firmware and the app
+struct Person : Parts, BaseChatMesh {
+  std::vector<string> got, cli;
+  int login = -1, receipts = 0;
+  string status;
+  uint32_t ack = 0, wait = 0;
+  Person(uint32_t seed, mesh::Radio& r) : Parts(seed), BaseChatMesh(r, millis_clock, rng, rtc, pool, tables) {
+    self_id = mesh::LocalIdentity(&rng);
+    mesh::Mesh::begin();
+  }
+  void onDiscoveredContact(ContactInfo&, bool, uint8_t, const uint8_t*) override { }
+  ContactInfo* processAck(const uint8_t* a) override {
+    if (!ack || memcmp(a, &ack, 4) != 0) return nullptr;
+    ack = 0;
+    receipts++;
+    return room();
+  }
+  void onContactPathUpdated(const ContactInfo&) override { }
+  void onMessageRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char* t) override { got.push_back(string("PLAIN ") + t); }
+  void onCommandDataRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char* t) override { cli.push_back(t); }
+  void onCLICommandRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char*, char*) override { }
+  void onSignedMessageRecv(const ContactInfo& from, mesh::Packet*, uint32_t, const uint8_t* who, const char* t) override {
+    CHECK(memcmp(who, from.id.pub_key, 4) == 0);
+    got.push_back(t);
+  }
+  void onChannelMessageRecv(const mesh::GroupChannel&, mesh::Packet*, uint32_t, const char*) override { }
+  uint8_t onContactRequest(const ContactInfo&, uint32_t, const uint8_t*, uint8_t, uint8_t*) override { return 0; }
+  void onContactResponse(const ContactInfo&, const uint8_t* d, uint8_t len) override {
+    if (len >= 13 && len <= 16 && d[4] == 0) login = d[7];
+    else status.assign((const char*)d, len);
+  }
+  uint32_t calcFloodTimeoutMillisFor(uint32_t air) const override { return 500 + 16 * air; }
+  uint32_t calcDirectTimeoutMillisFor(uint32_t air, uint8_t len) const override { return 500 + (6 * air + 250) * ((len & 63) + 1); }
+  void onSendTimeout() override { }
+
+  mesh::Identity known;
+  ContactInfo* room() { return lookupContactByPubKey(known.pub_key, PUB_KEY_SIZE); }
+  void meet(const BbsMesh& b) {
+    ContactInfo c = {};
+    c.id = known = b.self_id;
+    c.type = ADV_TYPE_ROOM;
+    c.out_path_len = OUT_PATH_UNKNOWN;
+    strcpy(c.name, b.prefs.name);
+    CHECK(addContact(c));
+  }
+};
+
+struct TheBoard : Parts, BbsMesh {
+  int saved = 0;
+  explicit TheBoard(mesh::Radio& r) : Parts(99), BbsMesh(the_board, r, millis_clock, rng, rtc, pool, tables) {
+    self_id = mesh::LocalIdentity(&rng);
+    strcpy(prefs.name, "Test board");
+    CHECK(bbs_open(7) == 1);
+    mesh::Mesh::begin();
+  }
+  void radioSettings(uint32_t& bw, uint8_t& sf) override { bw = 62500; sf = 8; }
+  void savePrefs() override { saved++; }
+};
+
+struct Repeater : Parts, mesh::Mesh {
+  Repeater(uint32_t seed, mesh::Radio& r) : Parts(seed), mesh::Mesh(r, millis_clock, rng, rtc, pool, tables) {
+    self_id = mesh::LocalIdentity(&rng);
+    mesh::Mesh::begin();
+  }
+  bool allowPacketForward(const mesh::Packet*) override { return true; }
+};
+
+struct World {
+  Air air;
+  std::vector<std::function<void()>> all;
+  void pass(uint32_t ms) { while (ms--) { now_ms++; for (auto& f : all) f(); } }
+
+  int logIn(Person& p, const char* password) {
+    p.login = -1;
+    p.sendLogin(*p.room(), password, p.wait);
+    pass(8000);
+    return p.login;
+  }
+  // As the app does it: once more if there is no receipt
+  string ask(Person& p, const string& text) {
+    size_t had = p.got.size();
+    int receipts = p.receipts;
+    uint32_t when = p.rtc.getCurrentTimeUnique();
+    for (int i = 0; i < 3 && p.receipts == receipts; i++) {
+      p.sendMessage(*p.room(), when, i, text.c_str(), p.ack, p.wait);
+      pass(9000);
+    }
+    CHECK(p.receipts == receipts + 1);
+    pass(6000);
+    string all;
+    for (; had < p.got.size(); had++) all += p.got[had];
+    if (getenv("SHOW")) std::cout << "    > " << text << "\n    " << all << "\n";
+    return all;
+  }
+  string manage(Person& p, const string& text) {
+    p.cli.clear();
+    p.sendCommandData(*p.room(), p.rtc.getCurrentTimeUnique(), 0, TXT_TYPE_CLI_DATA, text.c_str(), p.wait);
+    pass(8000);
+    return p.cli.empty() ? "" : p.cli.back();
+  }
+};
+static bool has(const string& all, const char* part) { return all.find(part) != string::npos; }
+
+// What people do, whoever and wherever they are
+static void aDay(World& w, TheBoard& board, Person& owner, Person& guest) {
+  // No password set: closed, also for the one everybody knows
+  CHECK(w.logIn(owner, "password") == -1);
+  char reply[160];
+  board.manage("password s3cret", reply, sizeof(reply));
+  CHECK(string(reply) == "OK" && board.saved == 1);
+
+  CHECK(w.logIn(owner, "s3cret") == 3);
+  CHECK(has(w.ask(owner, "hello"), "REGISTER"));
+  CHECK(has(w.ask(owner, "REGISTER Olive"), "sysop"));
+  CHECK(w.logIn(guest, "wrong") == -1);
+  CHECK(w.logIn(guest, "") == 2);
+  CHECK(has(w.ask(guest, "REGISTER Gus"), "aide must approve"));
+  CHECK(has(w.ask(guest, "N"), "Waiting"));
+  CHECK(has(w.ask(owner, "P"), "Gus"));
+  CHECK(has(w.ask(owner, "V Gus"), "Done"));
+  CHECK(has(w.ask(guest, "E Anybody on the hill today?"), "Posted #1"));
+  CHECK(has(w.ask(owner, "N"), "Anybody on the hill today?"));
+  CHECK(has(w.ask(owner, "N"), "Nothing new"));   // so the receipt arrived
+  CHECK(has(w.ask(owner, "M"), "Nothing new"));
+  CHECK(has(w.ask(owner, "E Gus See you there"), "Posted #2"));
+  CHECK(has(w.ask(guest, "M"), "See you there"));
+
+  // Managing it from the app, and nobody else can
+  CHECK(w.manage(owner, "set name Hill board") == "OK");
+  CHECK(string(board.prefs.name) == "Hill board");
+  CHECK(w.manage(owner, "01|get name") == "01|> Hill board");
+  CHECK(w.manage(guest, "password mine") == "");
+  CHECK(has(w.ask(guest, ".AD"), "K rooms"));
+  uint32_t tag;
+  owner.sendRequest(*owner.room(), 1, tag, owner.wait);
+  w.pass(8000);
+  CHECK(owner.status.size() >= 60 && (uint8_t)owner.status[4] == (3900 & 255));
+
+  // A new password takes the old rights away, and a private board stays private
+  CHECK(w.manage(owner, "password other") == "OK");
+  CHECK(w.manage(owner, "set name Mine") == "");
+  CHECK(!has(w.ask(owner, "H"), ".AD"));
+  CHECK(w.logIn(owner, "other") == 3);
+  CHECK(has(w.ask(owner, "H"), ".AD"));
+  CHECK(w.manage(owner, "set guest.password friends") == "OK");
+}
+
+// Then it keeps quiet
+static void quiet(World& w, int& sent) {
+  w.pass(60000);
+  int before = sent;
+  w.pass(1800000);
+  CHECK(sent == before);
+}
+
+static void inAHandheld(bool far) {
+  World w;
+  Chip mine(w.air), theirs(w.air), middle(w.air);
+  SharedRadio radio(mine, true);
+  radio.setGuestOn(true);
+  Person owner(1, radio.host), guest(2, theirs);
+  TheBoard board(radio.guest);
+  Repeater repeater(3, middle);
+  if (far) { inReach(mine, middle); inReach(middle, theirs); } else inReach(mine, theirs);
+  w.all = {[&] { owner.loop(); }, [&] { board.loop(); }, [&] { guest.loop(); }};
+  if (far) w.all.push_back([&] { repeater.loop(); });
+  owner.meet(board);
+  guest.meet(board);
+  aDay(w, board, owner, guest);
+  CHECK(guest.room()->out_path_len == (far ? 1 : 0));
+  quiet(w, mine.sent);
+  CHECK(mine.mistakes == 0);
+}
+
+static void inARepeater() {
+  World w;
+  Chip mast(w.air), one(w.air), two(w.air);
+  SharedRadio radio(mast, false);
+  radio.setGuestOn(true);
+  Repeater repeater(3, radio.host);
+  TheBoard board(radio.guest);
+  Person owner(1, one), guest(2, two);
+  inReach(mast, one);
+  inReach(mast, two);
+  w.all = {[&] { repeater.loop(); }, [&] { board.loop(); }, [&] { owner.loop(); }, [&] { guest.loop(); }};
+  owner.meet(board);
+  guest.meet(board);
+  aDay(w, board, owner, guest);
+  quiet(w, mast.sent);
+  CHECK(mast.mistakes == 0);
+}
+
+int main(int argc, char** argv) {
+  string what = argc > 1 ? argv[1] : "";
+  if (what == "handheld") inAHandheld(false);
+  else if (what == "far") inAHandheld(true);
+  else if (what == "repeater") inARepeater();
+  else return 2;
+  std::cout << (bad ? "FAIL " : "ok   ") << what << "\n";
+  return bad != 0;
+}
