@@ -20,12 +20,14 @@ computer, no internet.
 ## How it fits in
 
 - The board is a second node in the same radio, with its own key and name. The
-  MeshCore app shows it as a room: log in, and write to it. `H` lists what it
-  understands.
+  MeshCore app shows it as a room like any other: log in and you get what you
+  missed, write and all members can read it. `M anna See you at six` is for Anna
+  alone. `H` lists the rest.
 - The repeater or the handheld works as before, with the board on or off.
 - On a handheld the page "BBS" in the radio's menu turns it on. On a repeater,
   send `bbs password <new>` on its admin page or over USB.
-- It never sends anything unasked, and at most 180 seconds in any hour.
+- It only sends to people who logged in or wrote something in the last half hour,
+  and at most 180 seconds in any hour.
 
 ## What we changed
 

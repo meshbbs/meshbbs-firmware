@@ -27,7 +27,8 @@ uint32_t bbs_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet);
 #endif
 /// How long the board can be left alone after that, in milliseconds.
 uint32_t bbs_wait();
-/// Somebody logged in. Has to come before what they write.
+/// Somebody logged in. Has to come before what they write. If they are a member,
+/// the board then sends them what they missed.
 void bbs_login(const uint8_t* key, uint32_t owner);
 }
 
@@ -182,7 +183,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     _command_len = 0;
     switch (_command[0]) {
       case 1: {   // who and what is this radio
-        uint8_t f[58] = {5};
+        uint8_t f[58] = {5, ADV_TYPE_ROOM};
         uint32_t bw;
         uint8_t sf;
         radioSettings(bw, sf);
@@ -229,15 +230,18 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     }
   }
 
-  // Command layout: 2, type, attempt, time (4), key prefix (6), text
+  // Command layout: 2, type, attempt, time (4), key prefix (6), text. Somebody's
+  // post is of the signed type, and says whose it is before the text (4)
   void say(uint8_t n) {
-    Person* to = n > 13 ? find(_command + 7, 6) : nullptr;
-    size_t text = n > 13 ? n - 13 : 0;
+    bool post = _command[1] == TXT_TYPE_SIGNED_PLAIN;
+    uint8_t start = post ? 17 : 13;
+    Person* to = n > start ? find(_command + 7, 6) : nullptr;
+    size_t text = n > start ? n - start : 0;
     uint8_t d[9 + FRAME];
     memcpy(d, _command + 3, 4);
     d[4] = TXT_TYPE_SIGNED_PLAIN << 2 | (_command[2] & 3);
-    memcpy(d + 5, self_id.pub_key, 4);   // who wrote it: the board
-    memcpy(d + 9, _command + 13, text);
+    memcpy(d + 5, post ? _command + 13 : self_id.pub_key, 4);
+    memcpy(d + 9, _command + start, text);
     mesh::Packet* pkt = to ? createDatagram(PAYLOAD_TYPE_TXT_MSG, to->id, to->secret, d, 9 + text) : nullptr;
     if (!pkt) {
       uint8_t failed[2] = {1, 2};
@@ -614,6 +618,7 @@ public:
       if (!_people[i].changed) continue;
       _people[i].changed = false;
       bbs_login(_people[i].id.pub_key, _people[i].role == ADMIN);
+      _rest = 0;   // it may have something for them
     }
     uint32_t ms = _ms_now();
     _ms += ms - _last_ms;

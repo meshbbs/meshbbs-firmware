@@ -99,7 +99,10 @@ struct Parts {
 // A person with MeshCore's companion firmware and the app
 struct Person : Parts, BaseChatMesh {
   std::vector<string> got, cli;
+  const Person* friends[2] = {};   // whose names the app knows
+  uint32_t written = 0;            // the date on the last post
   int login = -1, receipts = 0;
+  size_t had = 0;   // messages, when the login was answered
   string status;
   uint32_t ack = 0, wait = 0;
   Person(uint32_t seed, mesh::Radio& r) : Parts(seed), BaseChatMesh(r, millis_clock, rng, rtc, pool, tables) {
@@ -117,14 +120,20 @@ struct Person : Parts, BaseChatMesh {
   void onMessageRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char* t) override { got.push_back(string("PLAIN ") + t); }
   void onCommandDataRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char* t) override { cli.push_back(t); }
   void onCLICommandRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char*, char*) override { }
-  void onSignedMessageRecv(const ContactInfo& from, mesh::Packet*, uint32_t, const uint8_t* who, const char* t) override {
-    CHECK(memcmp(who, from.id.pub_key, 4) == 0);
-    got.push_back(t);
+  void onSignedMessageRecv(const ContactInfo& from, mesh::Packet*, uint32_t when, const uint8_t* who, const char* t) override {
+    if (memcmp(who, from.id.pub_key, 4) == 0) return got.push_back(t);   // the board itself
+    for (int i = 0; i < 2; i++) {
+      if (!friends[i] || memcmp(who, friends[i]->self_id.pub_key, 4) != 0) continue;
+      got.push_back(string(i ? "Guest: " : "Owner: ") + t);
+      written = when;
+      return;
+    }
+    CHECK(!"a post of nobody we know");
   }
   void onChannelMessageRecv(const mesh::GroupChannel&, mesh::Packet*, uint32_t, const char*) override { }
   uint8_t onContactRequest(const ContactInfo&, uint32_t, const uint8_t*, uint8_t, uint8_t*) override { return 0; }
   void onContactResponse(const ContactInfo&, const uint8_t* d, uint8_t len) override {
-    if (len >= 13 && len <= 16 && d[4] == 0) login = d[7];
+    if (len >= 13 && len <= 16 && d[4] == 0) { login = d[7]; had = got.size(); }
     else status.assign((const char*)d, len);
   }
   uint32_t calcFloodTimeoutMillisFor(uint32_t air) const override { return 500 + 16 * air; }
@@ -190,8 +199,20 @@ static bool has(const string& all, const char* part) { return all.find(part) != 
 struct World {
   Air air;
   std::vector<std::function<void()>> all;
+  uint32_t now() { return 1790000000 + now_ms / 1000; }
   void pass(uint32_t ms) { while (ms--) { now_ms++; for (auto& f : all) f(); } }
 
+  // Somebody opens the room, and gets what they missed
+  string comeBack(Person& p, const char* password) {
+    size_t had = p.got.size();
+    CHECK(logIn(p, password) >= 2);
+    CHECK(p.had == had);   // nothing came before that
+    pass(30000);
+    string all;
+    for (; had < p.got.size(); had++) all += p.got[had] + "|";
+    if (getenv("SHOW")) std::cout << "    back: " << all << "\n";
+    return all;
+  }
   int logIn(Person& p, const char* password) {
     p.login = -1;
     p.sendLogin(*p.room(), password, p.wait);
@@ -224,6 +245,7 @@ struct World {
 
 // What people do, whoever and wherever they are
 static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, Person& guest) {
+  for (Person* p : {&owner, &guest}) { p->friends[0] = &owner; p->friends[1] = &guest; }
   // Fresh from the box: nobody there, and the chip isn't even running
   CHECK(!board->isOn());
 #ifndef BBS_FILES
@@ -246,12 +268,28 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(has(w.ask(guest, "N"), "Waiting"));
   CHECK(has(w.ask(owner, "P"), "Gus"));
   CHECK(has(w.ask(owner, "V Gus"), "Done"));
-  CHECK(has(w.ask(guest, "E Anybody on the hill today?"), "Posted #1"));
-  CHECK(has(w.ask(owner, "N"), "Anybody on the hill today?"));
+  // Both are in the room: what one writes reaches the other, in their name
+  owner.got.clear();
+  uint32_t wrote = w.now();
+  CHECK(w.ask(guest, "Anybody on the hill today?") == "");
+  w.pass(5000);
+  CHECK(owner.got.size() == 1 && owner.got[0] == "Guest: Anybody on the hill today?");
+  CHECK(owner.written >= wrote && owner.written <= wrote + 60);
   CHECK(has(w.ask(owner, "N"), "Nothing new"));   // so the receipt arrived
-  CHECK(has(w.ask(owner, "M"), "Nothing new"));
-  CHECK(has(w.ask(owner, "E Gus See you there"), "Posted #2"));
-  CHECK(has(w.ask(guest, "M"), "See you there"));
+  guest.got.clear();
+  CHECK(w.ask(owner, "M Gus See you there") == "Kept for Gus.");
+  w.pass(5000);
+  CHECK(guest.got.size() == 1 && guest.got[0] == "Owner: Private: See you there\nTo answer: M Olive ...");
+  // Hours later it comes when they are back, with the date it was written
+  w.pass(2 * 3600000);
+  guest.got.clear();
+  wrote = w.now();
+  CHECK(w.ask(owner, "Soup is on at six") == "");
+  w.pass(3 * 3600000);
+  CHECK(guest.got.empty());
+  CHECK(w.comeBack(guest, "") == "Owner: Soup is on at six|");
+  CHECK(guest.written >= wrote && guest.written <= wrote + 60);
+  CHECK(w.comeBack(guest, "") == "");
 
   // Starting over, as after tidying up, forgets nothing
   w.pass(20000);
@@ -269,7 +307,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(string(board->prefs.name) == "Hill board");
   CHECK(w.manage(owner, "01|get name") == "01|> Hill board");
   CHECK(w.manage(guest, "password mine") == "");
-  CHECK(has(w.ask(guest, ".AD"), "K rooms"));
+  CHECK(has(w.ask(guest, ".AD"), "Just write"));
   uint32_t tag;
   owner.sendRequest(*owner.room(), 1, tag, owner.wait);
   w.pass(8000);
@@ -360,11 +398,10 @@ static void inAHandheld(bool far, bool region = false) {
   // The phone and the board in its own radio don't need the air
   int before = mine.sent;
   CHECK(w.logIn(owner, "other") == 3);
-  CHECK(has(w.ask(owner, "E Only for those who come by"), "Posted"));
+  CHECK(w.ask(owner, "Only for those who come by") == "");
   CHECK(w.manage(owner, "get name") == "> Hill board");
   CHECK(mine.sent == before);
-  CHECK(w.logIn(guest, "friends") == 2);
-  CHECK(has(w.ask(guest, "N"), "come by") && mine.sent > before);
+  CHECK(w.comeBack(guest, "friends") == "Owner: Only for those who come by|" && mine.sent > before);
   CHECK(mine.mistakes == 0);
 }
 
@@ -386,7 +423,7 @@ static void fromTheMenu() {
   CHECK(has(w.ask(owner, "REGISTER Olive"), "sysop"));
 
   // More than fits: the oldest go, the newest stay
-  for (int i = 1; i <= 150; i++) CHECK(has(w.ask(owner, "E " + string(80, 'x') + " number " + std::to_string(i)), "Posted"));
+  for (int i = 1; i <= 150; i++) CHECK(w.ask(owner, string(80, 'x') + " number " + std::to_string(i)) == "");
   w.pass(70000);
   // Not once for every message
   CHECK(files.saves["/bbs.log"] <= 12);
@@ -416,7 +453,7 @@ static void fromTheMenu() {
     return has(w.ask(owner, "R"), text);
   };
   CHECK(w.logIn(owner, password.c_str()) == 3);
-  auto post = [&](const char* text) { CHECK(has(w.ask(owner, string("E ") + text), "Posted")); };
+  auto post = [&](const char* text) { CHECK(w.ask(owner, text) == ""); };
   const int MINUTE = 60000;
   w.pass(61 * MINUTE);
   CHECK(w.manage(owner, "get save") == "> after 60 min, or 10 min below 3.50 V");
@@ -490,7 +527,7 @@ static void aSlowChip(World& w, Person& guest) {
   // Should the chip not answer at once, nothing is lost, and it stays awake
   CHECK(w.logIn(guest, "friends") == 2);
   bbs_chip.failures = 1;
-  CHECK(has(w.ask(guest, "E Did this arrive?"), "Posted"));
+  CHECK(w.ask(guest, "Did this arrive?") == "");
   CHECK(has(w.ask(guest, "R"), "Did this arrive?"));
   CHECK(NRF_QSPI->ENABLE && bbs_chip.misuses == 0);
 }
