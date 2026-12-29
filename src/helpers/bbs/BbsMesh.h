@@ -30,6 +30,8 @@ uint32_t bbs_wait();
 /// Somebody logged in. Has to come before what they write. If they are a member,
 /// the board then sends them what they missed.
 void bbs_login(const uint8_t* key, uint32_t owner);
+/// The owner's own words for newcomers are in the input.
+void bbs_greet(uint32_t len);
 }
 
 #ifndef BBS_PEOPLE
@@ -538,11 +540,19 @@ protected:
   virtual void radioSettings(uint32_t& bw, uint8_t& sf) = 0;
   /** \brief  `prefs` changed: keep them. */
   virtual void savePrefs() = 0;
+  virtual void saveWelcome() = 0;
+  /** \brief  Has to be said again whenever the board starts. */
+  void greet() {
+    size_t n = strlen(welcome);
+    memcpy(bbs_input(), welcome, n);
+    bbs_greet(n);
+  }
   /** \brief  Whether changes wait to be saved together, so that it matters for how long. */
   virtual bool savesTogether() = 0;
 
 public:
   BbsPrefs prefs = {};
+  char welcome[101] = {};   // for newcomers. Empty: the usual words
 
   BbsMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::PacketManager& mgr, mesh::MeshTables& tables)
     : mesh::Mesh(radio, ms, rng, rtc, mgr, tables), _board(board) { }
@@ -565,6 +575,8 @@ public:
       c += 3;
     }
     while (*c == ' ') c++;
+    // How it has to be written on the radio's own page, so people do it here too
+    if (strncmp(c, "bbs ", 4) == 0) c += 4;
     bool changed = false;
     if (strncmp(c, "password ", 9) == 0 && c[9]) {
       changed = set(prefs.password, sizeof(prefs.password), c + 9, reply, most);
@@ -582,6 +594,13 @@ public:
       changed = set(prefs.name, sizeof(prefs.name), c + 9, reply, most);
     } else if (strcmp(c, "get name") == 0) {
       snprintf(reply, most, "> %s", prefs.name);
+    } else if (strncmp(c, "set welcome", 11) == 0 && (c[11] == ' ' || !c[11])) {
+      if (set(welcome, sizeof(welcome), c[11] ? c + 12 : "", reply, most)) {
+        greet();
+        saveWelcome();
+      }
+    } else if (strcmp(c, "get welcome") == 0) {
+      snprintf(reply, most, "> %s", welcome);
     } else if ((strncmp(c, "set save", 8) == 0 || strcmp(c, "get save") == 0) && !savesTogether()) {
       snprintf(reply, most, "This board saves everything at once");
     } else if (strncmp(c, "set save ", 9) == 0 || strncmp(c, "set save.low ", 13) == 0) {
@@ -604,7 +623,7 @@ public:
     } else if (strcmp(c, "ver") == 0) {
       snprintf(reply, most, "MeshBBS");
     } else {
-      snprintf(reply, most, "The board knows: password, set guest.password, set name, get save, set save, set save.low, set save.volts, advert, ver. The radio has its own admin page.");
+      snprintf(reply, most, "Board: password, advert, get/set name, welcome, guest.password, save, set save.low, save.volts. The radio has its own admin page.");
     }
     if (changed) savePrefs();
   }

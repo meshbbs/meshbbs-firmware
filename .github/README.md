@@ -26,6 +26,11 @@ computer, no internet.
 - The repeater or the handheld works as before, with the board on or off.
 - On a handheld the page "BBS" in the radio's menu turns it on. On a repeater,
   send `bbs password <new>` on its admin page or over USB.
+- `set welcome <text>` greets newcomers in your own words, 100 bytes at most. The
+  board adds how to join. On a repeater's own page it is `bbs set welcome <text>`,
+  as with all commands for the board.
+- `bbs heard` on a repeater lists who it hears directly: ID, coding rate, signal
+  to noise ratio, and how long ago.
 - It only sends to people who logged in or wrote something in the last half hour,
   and at most 180 seconds in any hour.
 

@@ -20,6 +20,8 @@ static uint32_t real_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet) { wok
 
 using std::string;
 
+FakeChip radio;
+
 void StrHelper::strncpy(char* to, const char* from, size_t n) { snprintf(to, n, "%s", from); }
 
 static int bad = 0;
@@ -263,7 +265,16 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(has(w.ask(owner, "hello"), "REGISTER"));
   CHECK(has(w.ask(owner, "REGISTER Olive"), "sysop"));
   CHECK(w.logIn(guest, "wrong") == -1);
-  CHECK(w.logIn(guest, "") == 2);
+  // Newcomers get the owner's own words, and always hear how to join
+  CHECK(w.manage(owner, "get welcome") == ">" || w.manage(owner, "get welcome") == "> ");
+  CHECK(w.manage(owner, "set welcome " + string(101, 'x')) == "Error, at most 100 letters");
+  CHECK(w.manage(owner, "bbs set welcome Witaj na wzgórzu! 🌞") == "OK");
+  CHECK(w.comeBack(guest, "") == "Witaj na wzgórzu! 🌞\nNew here? Write REGISTER and a name|");
+  CHECK(w.manage(owner, "set welcome " + string(100, 'x')) == "OK");
+  CHECK(w.comeBack(guest, "") == string(100, 'x') + "\nNew here? Write REGISTER and a name|");
+  CHECK(w.manage(owner, "set welcome") == "OK" && !files.exists("/bbs_welcome"));
+  CHECK(w.comeBack(guest, "") == "New here? Write REGISTER and a name, like REGISTER anna|");
+  CHECK(w.manage(owner, "set welcome Witaj!") == "OK");
   CHECK(has(w.ask(guest, "REGISTER Gus"), "aide must approve"));
   CHECK(has(w.ask(guest, "N"), "Waiting"));
   CHECK(has(w.ask(owner, "P"), "Gus"));
@@ -306,6 +317,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.manage(owner, "set name Hill board") == "OK");
   CHECK(string(board->prefs.name) == "Hill board");
   CHECK(w.manage(owner, "01|get name") == "01|> Hill board");
+  CHECK(w.manage(owner, "01|bbs get name") == "01|> Hill board");
   CHECK(w.manage(guest, "password mine") == "");
   CHECK(has(w.ask(guest, ".AD"), "Just write"));
   uint32_t tag;
@@ -337,6 +349,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.logIn(guest, "friends") == 2);
   CHECK(has(w.ask(guest, "R"), "Anybody on the hill"));
   CHECK(w.logIn(owner, "other") == 3);
+  CHECK(w.manage(owner, "get welcome") == "> Witaj!");
   CHECK(has(w.ask(owner, "H"), ".AD"));
   CHECK(board->order("off") == "OK, off");
   files.powerCut();
@@ -387,13 +400,24 @@ static void inAHandheld(bool far, bool region = false) {
   if (!far) {
     // Somebody announces themselves: one check for the whole radio is enough
     int before = signatures_checked;
-    guest.sendFlood(guest.createSelfAdvert("Gus"));
-    w.pass(5000);
     guest.sendZeroHop(guest.createSelfAdvert("Gus"));
+    w.pass(5000);
+    CHECK(has(board->order("heard"), "CR8 8dB 0m"));
+    guest.sendFlood(guest.createSelfAdvert("Gus"));
     w.pass(5000);
     CHECK(signatures_checked == before + 2);
   }
   CHECK(guest.room()->out_path_len == (far ? 1 : 0));
+  // Those in direct reach: whoever announced themselves, or the repeater that passed it on
+  if (far) {
+    CHECK(board->order("heard") == "> nobody yet");
+    if (region) guest.sendFloodScoped(*guest.room(), guest.createSelfAdvert("Gus"), 0);
+    else guest.sendFlood(guest.createSelfAdvert("Gus"));
+    w.pass(5000);
+  }
+  char who[16];
+  snprintf(who, sizeof(who), "%02X CR8 8dB ", (far ? repeater.self_id : guest.self_id).pub_key[0]);
+  CHECK(has(board->order("heard"), who) && !has(board->order("heard"), ","));
   quiet(w, mine.sent);
   // The phone and the board in its own radio don't need the air
   int before = mine.sent;
@@ -532,7 +556,26 @@ static void aSlowChip(World& w, Person& guest) {
   CHECK(NRF_QSPI->ENABLE && bbs_chip.misuses == 0);
 }
 #endif
+static void whoWeHear() {
+  BbsHeard list;
+  char r[150];
+  auto hear = [&](uint8_t route, uint8_t kind, std::vector<uint8_t> rest, float snr) {
+    rest.insert(rest.begin(), kind << PH_TYPE_SHIFT | route);
+    list.note(rest.data(), rest.size(), snr, 5, now_ms);
+    list.print(r, sizeof(r), now_ms + 125000);
+    return string(r);
+  };
+  // Neither the way ahead nor a question says who sent it
+  CHECK(hear(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_TXT_MSG, {1, 0xAA, 1, 2, 3}, 1) == "> nobody yet");
+  CHECK(hear(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_CONTROL, {0, 0x80, 4, 1, 2, 3, 4, 0xBB, 0}, 1) == "> nobody yet");
+  CHECK(hear(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_CONTROL, {0, 0x92, 4, 1, 2, 3, 4, 0xDE, 0xDF}, -7.5) == "> DE CR5 -7dB 2m");
+  CHECK(hear(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, {2, 0x3B, 0xC1, 1, 2, 3}, 4) == "> C1 CR5 4dB 2m, DE CR5 -7dB 2m");
+  for (uint8_t i = 1; i <= 12; i++) hear(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, {1, i, 1, 2, 3}, 4);
+  CHECK(has(r, "> 0C ") && has(r, " 05 ") && !has(r, " 04 ") && !has(r, "DE"));
+}
+
 static void inARepeater() {
+  whoWeHear();
   World w;
   Chip mast(w.air), one(w.air), two(w.air);
   SharedRadio radio(mast, false);

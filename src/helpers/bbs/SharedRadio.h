@@ -18,6 +18,12 @@ public:
   };
   Home* home = nullptr;
 
+  /** \brief  Gets to know everything the chip receives, while the chip still knows how. */
+  struct Ear {
+    virtual void heard(const uint8_t* raw, int len, float snr) = 0;
+  };
+  Ear* ear = nullptr;
+
   class Port : public mesh::Radio {
     friend class SharedRadio;
     static const int MOST = 3;
@@ -69,6 +75,7 @@ public:
         int len = _all._chip.recvRaw(bytes, sz);
         if (len > 0) {
           _copied = false;
+          if (_all.ear) _all.ear->heard(bytes, len, _all._chip.getLastSNR());
           if (_all._guest_on) _all.guest.hear(bytes, len, _all._chip.getLastSNR(), _all._chip.getLastRSSI());
           return len;
         }

@@ -12,12 +12,14 @@
 #else
   #include "BbsChip.h"
 #endif
+#include "BbsHeard.h"
 #include "BbsMesh.h"
 #include "SharedRadio.h"
 
 extern "C" uint32_t bbs_alive();
+extern RADIO_CLASS radio;   // MeshCore's, in target.cpp
 
-class BbsGuest : public BbsMesh {
+class BbsGuest : public BbsMesh, SharedRadio::Ear {
 public:
   /** \brief  See BbsMesh::scopeFor(). Only the host knows its regions. */
   typedef bool (*ScopeFor)(mesh::Packet* asked, TransportKey& scope);
@@ -25,6 +27,7 @@ public:
 private:
   static const uint8_t VERSION = 3;
   static constexpr const char* FILE_NAME = "/bbs_prefs";
+  static constexpr const char* WELCOME_NAME = "/bbs_welcome";
 
   SharedRadio& _shared;
   FILESYSTEM* _fs = nullptr;
@@ -36,6 +39,13 @@ private:
   uint8_t _sf = 10;
 
   BbsStore _store;
+  BbsHeard _heard;
+
+  void heard(const uint8_t* raw, int len, float snr) override {
+    uint8_t extra = 0;   // 1 to 4, for 4/5 to 4/8
+    ::radio.getLoRaRxHeaderInfo(&extra, nullptr);
+    _heard.note(raw, len, snr, 4 + extra, millis());
+  }
 
   // Measuring takes power too, so only once a minute, and only when it matters
   bool lowBattery() {
@@ -65,7 +75,9 @@ private:
   bool open() {
     uint32_t seed;
     getRNG()->random((uint8_t*)&seed, sizeof(seed));
-    return _store.open(seed);
+    if (!_store.open(seed)) return false;
+    greet();
+    return true;
   }
 
   void loadPrefs() {
@@ -85,7 +97,24 @@ private:
     f.close();
   }
 
+  void loadWelcome() {
+    File f = _fs->open(WELCOME_NAME, FILE_O_READ);
+    if (!f) return;
+    int n = f.read((uint8_t*)welcome, sizeof(welcome) - 1);
+    welcome[n > 0 ? n : 0] = 0;
+    f.close();
+  }
+
 protected:
+  // Not with the settings, so that older versions can still read those
+  void saveWelcome() override {
+    _fs->remove(WELCOME_NAME);
+    if (!welcome[0]) return;
+    File f = _fs->open(WELCOME_NAME, FILE_O_WRITE);
+    if (!f) return;
+    f.write((uint8_t*)welcome, strlen(welcome));
+    f.close();
+  }
   void savePrefs() override {
     _fs->remove(FILE_NAME);
     File f = _fs->open(FILE_NAME, FILE_O_WRITE);
@@ -130,6 +159,8 @@ public:
     prefs.low_battery = 3500;
     snprintf(prefs.name, sizeof(prefs.name), "MeshBBS %02X%02X", self_id.pub_key[0], self_id.pub_key[1]);
     loadPrefs();
+    loadWelcome();
+    _shared.ear = this;
     if (isOn() && !start()) _shared.setGuestOn(false);
     if (!isOn()) _store.rest();
     mesh::Mesh::begin();
@@ -187,6 +218,8 @@ public:
       else snprintf(reply, most, !on ? "OK, off" : prefs.password[0] ? "OK, on" : "OK, on. To manage it from the app: bbs password <new>");
     } else if (strcmp(c, "status") == 0) {
       snprintf(reply, most, "> %s: %s", prefs.name, isOn() ? "on" : "off");
+    } else if (strcmp(c, "heard") == 0) {
+      _heard.print(reply, most, millis());
     } else {
       manage(c, reply, most);
       // With its first password the board has an owner, and can start
