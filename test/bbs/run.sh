@@ -25,7 +25,7 @@ done
 wait
 # MeshCore keeps its packets forever, which is fine
 export ASAN_OPTIONS=detect_leaks=0
-for t in chip:repeater chip:mailbox chip:letters chip:neighbours files:handheld files:far files:region files:menu; do
+for t in chip:repeater chip:mailbox chip:letters chip:neighbours chip:behind files:handheld files:far files:region files:menu; do
   { "$OUT/run-${t%:*}" "${t#*:}" > "$OUT/$t.txt" 2>&1 || touch "$OUT/failed"; } &
 done
 wait

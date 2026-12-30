@@ -1418,6 +1418,61 @@ static void letters(bool neighbours) {
 #endif
 }
 
+// Anna is behind another repeater, which ignores what it passed on already. A new try of the
+// same message gets through, and Bob's app sends one when a message waits for long
+static void behindAnother() {
+  World w;
+  Chip mast(w.air), one(w.air), hill(w.air), two(w.air);
+  SharedRadio radio(mast, false);
+  Repeater repeater(3, radio.host), other(4, hill);
+  BoardPtr board(new TheBoard(radio));
+  Person bob(1, one), anna(2, two);
+  for (Person* p : {&bob, &anna}) { p->friends[0] = &bob; p->friends[1] = &anna; }
+  inReach(mast, one);
+  inReach(mast, hill);
+  inReach(hill, two);
+  w.all = {[&] { repeater.loop(); }, [&] { other.loop(); }, [&] { if (board) board->loop(62.5, 8); }, [&] { bob.loop(); }, [&] { anna.loop(); }};
+  for (Person* p : {&bob, &anna}) p->meet(*board);
+  CHECK(has(board->order("password s3cret"), "OK, on. Anybody"));
+  CHECK(w.logIn(bob, "s3cret") == 3 && has(w.ask(bob, "REGISTER Bob"), "sysop"));
+  CHECK(w.manage(bob, "set user.password ourhouse") == "OK");
+  CHECK(w.logIn(anna, "ourhouse") == 2 && has(w.ask(anna, "REGISTER Anna"), "Just write"));
+  for (auto pair : {std::pair<Person*, Person*>{&bob, &anna}, {&anna, &bob}}) {
+    ContactInfo n = {};
+    n.id = pair.second->self_id;
+    n.type = ADV_TYPE_CHAT;
+    n.out_path_len = OUT_PATH_UNKNOWN;
+    strcpy(n.name, "somebody");
+    CHECK(pair.first->addContact(n));
+  }
+  auto send = [&](const string& text, uint32_t when, int first, int tries) {
+    ContactInfo* c = bob.lookupContactByPubKey(anna.self_id.pub_key, PUB_KEY_SIZE);
+    int had = bob.receipts;
+    for (int i = first; i < first + tries && bob.receipts == had; i++) {
+      if (i >= 3) c->out_path_len = OUT_PATH_UNKNOWN;
+      bob.sendMessage(*c, when, i, text.c_str(), bob.ack, bob.wait);
+      w.pass(9000);
+    }
+    return bob.receipts > had;
+  };
+  auto times = [&](const string& text) { return std::count(anna.got.begin(), anna.got.end(), "PLAIN " + text); };
+  CHECK(send("Can you hear me?", bob.rtc.getCurrentTimeUnique(), 0, 4) && times("Can you hear me?") == 1);
+  two.deaf = true;
+  uint32_t when = bob.rtc.getCurrentTimeUnique();
+  CHECK(!send("Two hills away, that is far", when, 0, 4));
+  w.pass(600000);
+  two.deaf = false;
+  // It's so quiet here that the other repeater never forgets it
+  w.pass(12 * 3600000);
+  CHECK(times("Two hills away, that is far") == 0);
+  // The same message once more, as try number 4
+  send("Two hills away, that is far", when, 4, 1);
+  w.pass(60000);
+  CHECK(times("Two hills away, that is far") == 1);
+  w.pass(12 * 3600000);
+  CHECK(times("Two hills away, that is far") == 1);
+}
+
 int main(int argc, char** argv) {
   string what = argc > 1 ? argv[1] : "";
   if (what == "handheld") inAHandheld(false);
@@ -1427,6 +1482,7 @@ int main(int argc, char** argv) {
   else if (what == "mailbox") aMailbox();
   else if (what == "letters") letters(false);
   else if (what == "neighbours") letters(true);
+  else if (what == "behind") behindAnother();
 #ifdef BBS_FILES
   else if (what == "menu") fromTheMenu();
 #endif
