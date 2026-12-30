@@ -294,11 +294,11 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(has(w.ask(guest, "N"), "admin has to add you"));
   // The owner hears about it without asking, and answers with one word
   w.pass(5000);
-  CHECK(owner.got.size() == 1 && has(owner.got[0], "Gus wants to read and write here. To allow it: ADD Gus"));
+  CHECK(owner.got.size() == 1 && has(owner.got[0], "Gus wants to read and write here. To allow it: ADD Gus guest (or permguest, user, admin). To ban: BAN Gus"));
   guest.got.clear();
   CHECK(w.ask(owner, "ADD Gus") == "Gus is a guest now, and can read and write.");
   w.pass(5000);
-  CHECK(guest.got.size() == 1 && has(guest.got[0], "You're in. Just write"));
+  CHECK(guest.got.size() == 1 && has(guest.got[0], "You're in as a guest. Just write"));
   // Both are in the room: what one writes reaches the other, in their name
   owner.got.clear();
   uint32_t wrote = w.now();
@@ -359,7 +359,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   // What a board doesn't have gets MeshCore's own words, not a list of commands
   CHECK(w.manage(owner, "04|get radio") == "04|??: radio" && w.manage(owner, "set lat 53.1") == "unknown config: lat 53.1");
   CHECK(has(w.manage(owner, "clock"), "Unknown command"));
-  CHECK(has(w.ask(guest, ".AD"), "Just write"));
+  CHECK(w.ask(guest, ".AD") == "Msgs sent here are public by default. Private msgs: M Anna hello");
   uint32_t tag;
   owner.sendRequest(*owner.room(), 1, tag, owner.wait);
   w.pass(8000);
