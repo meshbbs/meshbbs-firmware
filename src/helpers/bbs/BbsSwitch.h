@@ -6,6 +6,7 @@ struct BbsStatus {
   bool on;
   const char* name;
   const char* password;
+  bool open;   // no guest password
 };
 BbsStatus bbs_status();
 /** \brief  The radio is about to restart or switch off. */

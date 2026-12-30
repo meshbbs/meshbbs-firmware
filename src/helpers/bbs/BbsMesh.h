@@ -420,15 +420,21 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     uint32_t hour = _ms / 3600000;
     if (p && p->hour != hour) p->wrong = 0;
     if (p) p->hour = hour;
-    if (p && password[0] && p->wrong >= 10) return;
+    bool guess = password[0] && !(p && p->wrong >= 10);
+    if (password[0] && !guess && !isOpen()) return;
     uint8_t role;
-    bool user = false;
-    if (prefs.password[0] && strcmp(password, prefs.password) == 0) role = ADMIN;
-    else if (prefs.user_password[0] && strcmp(password, prefs.user_password) == 0) {
+    bool user = false, missed = false;
+    if (guess && prefs.password[0] && strcmp(password, prefs.password) == 0) role = ADMIN;
+    else if (guess && prefs.user_password[0] && strcmp(password, prefs.user_password) == 0) {
       role = MEMBER;
       user = true;
     } else if (!password[0] && p) role = p->role;
-    else if (strcmp(password, prefs.guest_password) == 0) role = MEMBER;
+    else if (isOpen()) {
+      // Without a guest password any word will do, since people try "guest" or
+      // "hello". It still counts as a guess, or somebody could go on forever
+      role = p ? p->role : MEMBER;
+      missed = guess;
+    } else if (strcmp(password, prefs.guest_password) == 0) role = MEMBER;
     else {
       if (p) p->wrong++;
       return;   // as MeshCore does: no answer
@@ -439,6 +445,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     p->has_secret = true;
     p->role = role;
     p->user |= user;
+    p->wrong += missed;
     p->last_request = when;
     // Whoever knows the password may also have a clock that is behind
     if (p->last_message > when) p->last_message = when;
@@ -676,6 +683,9 @@ public:
     bool scoped = scopeFor(nullptr, scope);
     if (pkt) flood(pkt, 0, 1, scoped ? &scope : nullptr);
   }
+
+  /** \returns  true if everybody can log in. Reading and writing still takes an admin's approval. */
+  bool isOpen() const { return !prefs.guest_password[0]; }
 
   /** \brief  What an admin can type in the app, or the owner on the radio itself. */
   void manage(const char* c, char* reply, size_t most) {

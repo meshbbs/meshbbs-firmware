@@ -505,7 +505,7 @@ public:
       char line[40];
       display.setColor(UIColor::primary_txt);
       display.setTextSize(1);
-      snprintf(line, sizeof(line), "BBS: %s", bbs.on ? "ON" : "OFF");
+      snprintf(line, sizeof(line), "BBS: %s", !bbs.on ? "OFF" : bbs.open ? "ON, open to all" : "ON");
       display.drawTextCentered(display.width() / 2, 20, line);
       if (bbs.on) {
         display.drawTextEllipsized(0, 31, display.width(), bbs.name);

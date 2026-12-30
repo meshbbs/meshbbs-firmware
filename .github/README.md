@@ -26,6 +26,8 @@ computer, no internet.
 - The repeater or the handheld works as before, with the board on or off.
 - On a handheld the page "BBS" in the radio's menu turns it on. On a repeater,
   send `bbs password <new>` on its admin page or over USB.
+- Until you `set guest.password <word>`, any password lets people log in. To read
+  or write they need your approval either way.
 - `set welcome <text>` greets newcomers in your own words, 100 bytes at most. The
   board adds how to join. On a repeater's own page it is `bbs set welcome <text>`,
   as with all commands for the board.

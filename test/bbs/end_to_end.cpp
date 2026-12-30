@@ -258,22 +258,25 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.logIn(guest, "") == -1);
   // Without a password there is no admin, also not with the one everybody knows
   CHECK(has(board->order("on"), "OK, on"));
-  CHECK(w.logIn(owner, "password") == -1);
+  CHECK(w.logIn(owner, "password") == 2);
   CHECK(board->order("off") == "OK, off");
   CHECK(w.logIn(guest, "") == -1);
-  CHECK(board->order("password s3cret") == "OK, on" && board->isOn());
+  // Whoever switches it on hears that the door is open
+  string opened = board->order("password s3cret");
+  CHECK(has(opened, "OK, on. Anybody can log in") && has(opened, "guest.password <new>") && board->isOn());
 
   CHECK(w.logIn(owner, "s3cret") == 3);
   CHECK(has(w.ask(owner, "hello"), "REGISTER"));
   CHECK(has(w.ask(owner, "REGISTER Olive"), "sysop"));
-  CHECK(w.logIn(guest, "wrong") == -1);
+  // Any word lets people in, but doesn't make anybody an admin, or an admin less
+  CHECK(w.logIn(owner, "s3crte") == 3);
   w.pass(180000);   // logins of people without an account are limited
   // Newcomers get the owner's own words, and always hear how to join. But only
   // once: the app logs in whenever it is opened
   CHECK(w.manage(owner, "get welcome") == ">" || w.manage(owner, "get welcome") == "> ");
   CHECK(w.manage(owner, "set welcome " + string(101, 'x')) == "Error, at most 100 letters");
   CHECK(w.manage(owner, "bbs set welcome Witaj na wzgórzu! 🌞") == "OK");
-  CHECK(w.comeBack(guest, "") == "Witaj na wzgórzu! 🌞\nNew here? Write REGISTER and a name|");
+  CHECK(w.comeBack(guest, "guest") == "Witaj na wzgórzu! 🌞\nNew here? Write REGISTER and a name|");
   CHECK(w.comeBack(guest, "") == "");
   CHECK(w.manage(owner, "set welcome " + string(100, 'x')) == "OK");
   CHECK(w.ask(guest, "hello") == string(100, 'x') + "\nNew here? Write REGISTER and a name");
@@ -642,7 +645,7 @@ static void aMailbox() {
   };
   owner.meet(*board);
   user.meet(*board);
-  CHECK(board->order("password s3cret") == "OK, on");
+  CHECK(has(board->order("password s3cret"), "OK, on. Anybody"));
   CHECK(w.logIn(owner, "s3cret") == 3 && has(w.ask(owner, "REGISTER Olive"), "sysop"));
   CHECK(has(w.ask(owner, ".P Casa"), "Only users see it"));
   CHECK(w.manage(owner, "set user.password ourhouse") == "OK" && w.manage(owner, "get user.password") == "> ourhouse");
@@ -711,6 +714,12 @@ static void aMailbox() {
   CHECK(w.logIn(user, "ourhouse") == -1 && w.logIn(user, "") == 2);
   w.pass(3600000);
   CHECK(w.logIn(user, "ourhouse") == 2);
+  // Nor where any word gets an answer: after a few, even the right one is just a word
+  CHECK(w.logIn(owner, "s3cret") == 3 && w.manage(owner, "set guest.password") == "OK");
+  for (int i = 0; i < 12; i++) CHECK(w.logIn(user, "guess") == 2);
+  CHECK(w.logIn(user, "s3cret") == 2);
+  CHECK(w.manage(owner, "set guest.password friends") == "OK");
+  w.pass(3600000);
 
   // A crowd that doesn't belong here
   std::vector<std::unique_ptr<Person>> crowd;

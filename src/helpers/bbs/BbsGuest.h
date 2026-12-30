@@ -221,7 +221,8 @@ public:
     if (strcmp(c, "on") == 0 || strcmp(c, "off") == 0) {
       bool on = c[1] == 'n';
       if (!turn(on)) snprintf(reply, most, "Error, the flash chip doesn't work");
-      else snprintf(reply, most, !on ? "OK, off" : prefs.password[0] ? "OK, on" : "OK, on. To manage it from the app: bbs password <new>");
+      else snprintf(reply, most, !on ? "OK, off" : !prefs.password[0] ? "OK, on. To manage it from the app: bbs password <new>" : !isOpen() ? "OK, on" :
+        "OK, on. Anybody can log in, but only those you let in can read and write. To ask for a password: bbs set guest.password <new>");
     } else if (strcmp(c, "status") == 0) {
       snprintf(reply, most, "> %s: %s", prefs.name, isOn() ? "on" : "off");
 #ifndef BBS_FILES
