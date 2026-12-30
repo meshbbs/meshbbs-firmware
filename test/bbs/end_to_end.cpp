@@ -116,7 +116,14 @@ struct Person : Parts, BaseChatMesh {
     mesh::Mesh::begin();
   }
   void onDiscoveredContact(ContactInfo&, bool, uint8_t, const uint8_t*) override { }
+  // The companion's radio knows the receipts of its last eight messages (EXPECTED_ACK_TABLE_SIZE)
+  uint32_t expected[8] = {};
+  int next_expected = 0;
+  void expect() { expected[next_expected++ % 8] = ack; }
   ContactInfo* processAck(const uint8_t* a) override {
+    for (uint32_t& e : expected) {
+      if (e && memcmp(a, &e, 4) == 0) { e = 0; receipts++; return room(); }
+    }
     if (!ack || memcmp(a, &ack, 4) != 0) return nullptr;
     ack = 0;
     receipts++;
@@ -1241,12 +1248,17 @@ static void letters(bool neighbours) {
   contact(bob, anna);
   contact(anna, bob);
   // As an app does it: a few tries, the last one by flood. Returns whether the radio confirmed
+  string numbers;   // of all receipts that would have done
   auto write = [&](Person& from, Person& to, const string& text) {
+    numbers.clear();
     int had = from.receipts;
     uint32_t when = from.rtc.getCurrentTimeUnique();
     for (int i = 0; i < 4 && from.receipts == had; i++) {
       if (i == 3) contact(from, to)->out_path_len = OUT_PATH_UNKNOWN;
       CHECK(from.sendMessage(*contact(from, to), when, i, text.c_str(), from.ack, from.wait) != MSG_SEND_FAILED);
+      numbers += string((const char*)&from.ack, 4);
+      from.expect();
+      from.ack = 0;
       w.pass(6000);
     }
     return from.receipts > had;
@@ -1363,22 +1375,26 @@ static void letters(bool neighbours) {
   // His app had no receipt, and asks
   off(anna, two);
   CHECK(!write(bob, anna, "Call me"));
-  uint32_t receipt = bob.ack;
-  string question = string{10, (char)200, 1} + string((const char*)&receipt, 4) + '\4';
+  // To whom, how many seconds ago the first try was, and the receipts
+  auto did_you_hear = [&](int seconds) { return string{10, (char)200, 1, (char)seconds, 0, (char)(numbers.size() / 4)} + numbers; };
+  string question = did_you_hear(100);
+  uint32_t receipt;
+  memcpy(&receipt, numbers.data(), 4);
   w.pass(20000);
   CHECK(queue(his).size() == 4);   // so short that the board can't know that it's one message
   CHECK(his.ask(question)[1] == 0 && his.ask(question)[1] == 0);
   waits = queue(his);
-  CHECK(waits.size() == 1 && waits[0].receipt == receipt && waits[0].state == 2);
+  // One entry for each try, and all of them say which message it is
+  CHECK(waits.size() == 4);
+  for (const Entry& e : waits) CHECK(e.receipt == receipt && e.state == 2);
   // The board didn't hear this one, so he has to send it again
   mast.deaf = true;
   bob.sendMessage(*contact(bob, anna), bob.rtc.getCurrentTimeUnique(), 0, "The board is asleep", bob.ack, bob.wait);
   w.pass(20000);
   mast.deaf = false;
-  receipt = bob.ack;
-  question = string{10, (char)200, 1} + string((const char*)&receipt, 4);
-  CHECK(his.ask(question)[1] == 7 && queue(his).size() == 1);
-  CHECK(his.ask(string{10, (char)200, 9, 1, 2, 3, 4})[1] == 4);
+  numbers = string((const char*)&bob.ack, 4);
+  CHECK(his.ask(did_you_hear(20))[1] == 7 && queue(his).size() == 4);
+  CHECK(his.ask(string{10, (char)200, 9, 1, 0, 1, 1, 2, 3, 4})[1] == 4);
   // Nor does the way of the receipt matter, now that everybody knows its number
   two.deaf = false;
   w.pass(5 * 3600000);
@@ -1402,8 +1418,7 @@ static void letters(bool neighbours) {
   CHECK(queue(his).size() <= 20);
   // A real one still gets through, because his app says that it is one
   CHECK(!write(bob, anna, "This one is real"));
-  receipt = bob.ack;
-  CHECK(his.ask(string{10, (char)200, 1} + string((const char*)&receipt, 4))[1] == 0);
+  CHECK(his.ask(did_you_hear(100))[1] == 0);
   two.deaf = false;
   anna.got.clear();
   uint32_t aired = mast.aired;

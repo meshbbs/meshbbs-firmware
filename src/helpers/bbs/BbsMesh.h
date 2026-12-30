@@ -138,9 +138,9 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // the board keeps it and tries again later. It's locked, so nobody can read it here
   static const uint32_t WAIT_FOR_RECEIPT = 15000;
   static const uint8_t AS_IT_IS = 0x7F;   // see say()
-  struct Overheard { uint8_t len, data[MAX_PACKET_PAYLOAD]; bool confirmed; uint32_t receipt, when; } _overheard[BBS_OVERHEARD] = {};
+  struct Overheard { uint8_t len, data[MAX_PACKET_PAYLOAD]; bool confirmed; uint32_t receipt, first, last; } _overheard[BBS_OVERHEARD] = {};
   // The one that this radio sent again, and what to tell the board when it's confirmed
-  struct { uint8_t to, from; bool known; uint32_t receipt, when; } _again = {};
+  struct { uint8_t to, from; uint32_t receipts[4], token, when; } _again = {};
   // Receipts come over other ways too, and count once
   uint32_t _heard_receipts[8] = {};
   uint8_t _next_receipt = 0;
@@ -292,7 +292,8 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     answer(*p, _question.flood, _question.path, _question.path_len, r, 4 + n);
   }
 
-  // Of several tries of the same message only the first block is different
+  // Of several tries of the same message only the first block is different. The first one
+  // stays, because whoever makes up another has to hear it before
   void overhear(mesh::Packet* pkt) {
     uint8_t n = pkt->payload_len;
     const uint8_t* p = pkt->payload;
@@ -300,16 +301,18 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     _seen.markSeen(pkt);   // it comes over other ways too, and this is not for us
     Overheard* to = nullptr;
     for (Overheard& o : _overheard) {
-      if (o.len == n && n > 20 && memcmp(o.data, p, 2) == 0 && memcmp(o.data + 20, p + 20, n - 20) == 0) to = &o;
+      if (o.len == n && n > 20 && memcmp(o.data, p, 2) == 0 && memcmp(o.data + 20, p + 20, n - 20) == 0) {
+        o.last = _ms;
+        return;
+      }
     }
     for (Overheard& o : _overheard) if (!to && !o.len) to = &o;
     if (!to) return;   // too much at once
-    bool confirmed = to->len && to->confirmed;
     to->len = n;
     memcpy(to->data, p, n);
-    to->confirmed = confirmed;
+    to->confirmed = false;
     to->receipt = 0;
-    to->when = _ms;
+    to->first = to->last = _ms;
   }
 
   // The number is readable in a receipt, but not for which message it is. By flood it is
@@ -320,9 +323,9 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     if (pkt->payload_len < 4 || pkt->getPayloadType() == PAYLOAD_TYPE_MULTIPART) return;
     uint32_t receipt;
     memcpy(&receipt, p, 4);
-    if (_again.receipt && _ms - _again.when < WAIT_FOR_RECEIPT && (way ? p[0] == _again.from && p[1] == _again.to : !_again.known || receipt == _again.receipt)) {
-      uint32_t done = _again.receipt;
-      _again.receipt = 0;
+    if (_again.token && _ms - _again.when < WAIT_FOR_RECEIPT && (way ? p[0] == _again.from && p[1] == _again.to : !_again.receipts[0] || among(_again.receipts, p))) {
+      uint32_t done = _again.token;
+      _again.token = 0;
       received((const uint8_t*)&done);
       return;
     }
@@ -336,7 +339,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     for (Overheard& o : _overheard) {
       if (!o.len || o.confirmed || (way && (p[0] != o.data[1] || p[1] != o.data[0]))) continue;
       open++;
-      if (!latest || o.when > latest->when) latest = &o;
+      if (!latest || (int32_t)(o.last - latest->last) > 0) latest = &o;
     }
     if (!latest) return;
     latest->confirmed = true;
@@ -346,12 +349,12 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // One that waited long enough, or all from the person whose app asks about them
   bool __attribute__((noinline)) handOver(const Person* asks) {
     for (Overheard& o : _overheard) {
-      if (!o.len || (asks ? !asks->id.isHashMatch(o.data + 1) : _ms - o.when < WAIT_FOR_RECEIPT)) continue;
+      if (!o.len || (asks ? !asks->id.isHashMatch(o.data + 1) : (uint32_t)_ms - o.last < WAIT_FOR_RECEIPT)) continue;
       memcpy(bbs_input(), &o.receipt, 4);
       memcpy(bbs_input() + 4, o.data, o.len);
       uint8_t n = o.len;
       o.len = 0;
-      bbs_overheard(4 + n, (o.confirmed ? 1 : 0) | (asks ? 2 : 0), _ms, getRTCClock()->getCurrentTime());
+      bbs_overheard(4 + n, (o.confirmed ? 1 : 0) | ((uint32_t)_ms - o.first) / 1000 << 8, _ms, getRTCClock()->getCurrentTime());
       if (!asks) return true;
     }
     return false;
@@ -440,22 +443,22 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     uint32_t id;
     memcpy(&id, _command + 3, 4);
     uint32_t n = to ? bbs_locked(id) : 0;
-    mesh::Packet* pkt = n > 4 && n - 4 <= MAX_PACKET_PAYLOAD ? obtainNewPacket() : nullptr;
+    mesh::Packet* pkt = n > 16 && n - 16 <= MAX_PACKET_PAYLOAD ? obtainNewPacket() : nullptr;
     if (!pkt) {
       uint8_t failed[2] = {1, 2};
       tell(failed, 2);
       return;
     }
     pkt->header = PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT;
-    pkt->payload_len = n - 4;
-    memcpy(pkt->payload, bbs_output() + 4, n - 4);
-    memcpy(&_again.receipt, bbs_output(), 4);
-    _again.known = _again.receipt != 0;
-    while (!_again.receipt) getRNG()->random((uint8_t*)&_again.receipt, 4);
+    pkt->payload_len = n - 16;
+    memcpy(pkt->payload, bbs_output() + 16, n - 16);
+    memcpy(_again.receipts, bbs_output(), 16);
+    // For the board, which only wants to hear one number
+    do getRNG()->random((uint8_t*)&_again.token, 4); while (!_again.token);
     _again.to = pkt->payload[0];
     _again.from = pkt->payload[1];
     _again.when = _ms;
-    sent(*to, pkt, _again.receipt);
+    sent(*to, pkt, _again.token);
   }
 
   // Command layout: 2, type, attempt, time (4), key prefix (6), text. Somebody's
