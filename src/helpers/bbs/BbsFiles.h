@@ -14,6 +14,7 @@ extern "C" {
 void bbs_start(uint32_t seed);
 uint32_t bbs_log_size();
 uint32_t bbs_compact(uint32_t most);
+void bbs_space(uint32_t most);
 uint32_t bbs_disk_read(uint32_t disk, uint32_t at, uint8_t* to, uint32_t len);
 uint32_t bbs_disk_write(uint32_t disk, uint32_t at, const uint8_t* from, uint32_t len);
 }
@@ -68,10 +69,12 @@ class BbsStore {
     if (i == 0) bbs_unsaved = 0;
   }
 
+  // How large the log may be after tidying up
+  static const uint32_t MOST = BBS_LOG_BYTES / 3 * 2;
   // The old log is there until the new one is complete
   bool tidy(uint32_t seed) {
     _fs->remove(NEW);
-    bool ok = open(1, NEW) && bbs_compact(BBS_LOG_BYTES / 3 * 2);
+    bool ok = open(1, NEW) && bbs_compact(MOST);
     close(1);
     close(0);
     if (ok) {
@@ -81,6 +84,7 @@ class BbsStore {
     _gave_up = !ok;   // rather a long log than trying forever
     if (!open(0, LOG)) return false;
     bbs_start(seed);
+    bbs_space(MOST);
     return true;
   }
 
@@ -94,6 +98,7 @@ public:
     if (!_fs->exists(LOG) && _fs->exists(NEW)) _fs->rename(NEW, LOG);
     if (!open(0, LOG)) return false;
     bbs_start(seed);
+    bbs_space(MOST);
     return !untidy() || tidy(seed);
   }
   bool untidy() { return !_gave_up && bbs_log_size() > BBS_LOG_BYTES; }
