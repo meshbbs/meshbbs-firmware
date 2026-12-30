@@ -97,6 +97,7 @@ public:
     return !untidy() || tidy(seed);
   }
   bool untidy() { return !_gave_up && bbs_log_size() > BBS_LOG_BYTES; }
+  bool sweep() { return false; }
   void rest() { }
   static const bool SAVES_TOGETHER = true;
   /** \brief  How many changes a power cut would undo. */

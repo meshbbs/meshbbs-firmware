@@ -21,7 +21,7 @@ inline void digitalWrite(int, int) { }
 inline void pinMode(int, int) { }
 struct CustomLFS_QSPIFlash {
   bool _qspi_initialized = false;
-  int uses = 0, misuses = 0, opened = 0, failures = 0;
+  int uses = 0, misuses = 0, opened = 0, failures = 0, erased = 0;
   bool use() { uses++; if (!the_qspi.ENABLE) misuses++; return the_qspi.ENABLE; }
   bool waitForQSPIReady() {
     bool ok = the_qspi.ENABLE && the_qspi.TASKS_ACTIVATE;
@@ -43,5 +43,5 @@ struct CustomLFS_QSPIFlash {
     for (uint32_t i = 0; i < n; i++) all[at + i] &= ((const uint8_t*)from)[i];
     return true;
   }
-  bool rawErase(uint32_t at) { if (!use()) return false; memset(&all[at], 0xFF, 4096); return true; }
+  bool rawErase(uint32_t at) { if (!use()) return false; memset(&all[at], 0xFF, 4096); erased++; return true; }
 };

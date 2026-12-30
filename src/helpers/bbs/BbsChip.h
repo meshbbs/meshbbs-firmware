@@ -8,6 +8,7 @@ extern "C" {
 uint32_t bbs_open(uint32_t seed);
 uint32_t bbs_untidy();
 void bbs_tidy();
+uint32_t bbs_sweep();
 uint32_t bbs_chip_size();
 uint32_t bbs_chip_read(uint32_t at, uint8_t *to, uint32_t len);
 uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len);
@@ -110,6 +111,8 @@ public:
   /** \brief  Starts the board, also again. The chip only runs once this is called. */
   bool open(uint32_t seed) { return (_runs || (_runs = bbs_chip.begin())) && bbs_open(seed) == 1; }
   bool untidy() { return bbs_untidy(); }
+  /** \brief  Erases a little of what the board has moved away from. False once nothing is left. */
+  bool sweep() { return bbs_sweep() == 1; }
   void rest() { bbs_chip.close(); }
   static const bool SAVES_TOGETHER = false;
   // Every message goes to a fresh place, so there is no reason to wait

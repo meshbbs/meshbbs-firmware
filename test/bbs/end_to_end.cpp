@@ -16,6 +16,7 @@ static uint32_t real_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet) { wok
 #include <iostream>
 #include <memory>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 using std::string;
@@ -854,6 +855,29 @@ static void aMailbox() {
   w.pass(60000);
   CHECK(user.got.size() == 1 && user.got[0] == "Owner: Last one");
   CHECK(has(w.ask(user, "R"), "Who was that?") && has(w.ask(owner, "U"), "Uma user, 0d"));
+#ifndef BBS_FILES
+  // What the log has left goes in small steps, so that the radio never waits long
+  auto halves = [] {
+    const size_t half = ((2 << 20) - 16384) / 2;
+    int n = 0;
+    for (size_t at : {size_t(0), half}) n += std::any_of(&bbs_chip.all[at], &bbs_chip.all[at] + half, [](uint8_t b) { return b != 0xFF; });
+    return n;
+  };
+  w.pass(60000);
+  CHECK(halves() == 1 && !NRF_QSPI->ENABLE);
+  int before_it = bbs_chip.uses;
+  CHECK(has(board->order("tidy"), "OK, took ") && halves() == 2);
+  CHECK(bbs_chip.uses - before_it < 300);   // looking at the whole chip alone would be 1000
+  int most = 0, steps = 0;
+  for (; halves() == 2 && steps < 60000; steps++) {
+    int erased = bbs_chip.erased, uses = bbs_chip.uses;
+    w.pass(1);
+    CHECK(bbs_chip.erased - erased <= 1);
+    most = std::max(most, bbs_chip.uses - uses);
+  }
+  CHECK(halves() == 1 && most <= 10);
+  CHECK(has(w.ask(user, "R"), "Who was that?"));
+#endif
   CHECK(mast.mistakes == 0);
 }
 

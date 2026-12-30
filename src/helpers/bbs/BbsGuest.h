@@ -38,6 +38,8 @@ private:
   uint32_t _checked = 0, _saved = 0, _looked = 0;
   float _bw = 250;
   uint8_t _sf = 10;
+  bool _sweeping = false;
+  uint32_t _swept = 0;
 
   BbsStore _store;
   BbsHeard _heard;
@@ -79,7 +81,16 @@ private:
     if (!_store.open(seed)) return false;
     greet();
     rememberAll();
+    _sweeping = true;
     return true;
+  }
+
+  // Cleaning the whole chip at once would keep the radio waiting for seconds. One
+  // step takes about as long as a short packet is on the air
+  void sweep() {
+    if (!_sweeping || millis() - _swept < 200) return;
+    _swept = millis();
+    _sweeping = _store.sweep();
   }
 
   void loadPrefs() {
@@ -186,16 +197,17 @@ public:
     return true;
   }
 
-  bool hasPendingWork() const { return isOn() && BbsMesh::hasPendingWork(); }
+  bool hasPendingWork() const { return isOn() && (_sweeping || BbsMesh::hasPendingWork()); }
 
   void loop(float bw_khz, uint8_t sf) {
     if (!isOn()) return;
     _bw = bw_khz;
     _sf = sf;
     BbsMesh::loop();
+    if (!BbsMesh::hasPendingWork()) sweep();
     if (!BbsMesh::hasPendingWork()) _store.rest();
     saveInTime();
-    if (millis() - _checked < 60000 || BbsMesh::hasPendingWork()) return;
+    if (millis() - _checked < 60000 || hasPendingWork()) return;
     _checked = millis();
     // Tidying up takes a moment, and only happens once in a long while
     if ((_store.untidy() || !bbs_alive()) && !open()) turn(_works = false);
