@@ -899,7 +899,7 @@ static void aMailbox() {
   CHECK(has(w.ask(user, "R"), "Who was that?"));
 
   // On 2026-12-30 the real chip lost everything at every restart, before anything was
-  // cleaned and after, because the board didn't wait for the answers
+  // cleaned and after
   for (int i = 0; i < 4; i++) {
     if (i % 2) CHECK(has(board->order("tidy"), "OK, took "));
     if (i > 1) w.pass(120000);

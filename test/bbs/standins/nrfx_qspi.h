@@ -1,6 +1,8 @@
 // The processor's connection to a flash chip, and the chip. As strict as the real
-// ones: answers come late and in turn, writing only clears bits, and the chip stays
-// busy for a while after it. Whoever doesn't wait gets nonsense.
+// ones: answers come late and in turn, and the chip stays busy for a while after
+// writing. Whoever doesn't wait gets nonsense. Writing over something doesn't only
+// clear bits, as on most chips: those by Puya, which these radios have, store what
+// they are told.
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -85,7 +87,7 @@ inline void nrf_qspi_task_trigger(TheChip* c, nrf_qspi_task_t task) {
   });
   else if (task == NRF_QSPI_TASK_WRITESTART) c->start(5, [=] {
     if (!c->use()) return;
-    for (uint32_t i = 0; i < o.n; i++) c->all[o.at + i] &= o.from[i];
+    memcpy(&c->all[o.at], o.from, o.n);
     c->work(150);
   });
   else if (task == NRF_QSPI_TASK_ERASESTART) c->start(2, [=] {
