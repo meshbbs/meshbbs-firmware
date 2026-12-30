@@ -655,6 +655,72 @@ static void inARepeater() {
   CHECK(mast.mistakes == 0);
 }
 
+// An app on a phone: it asks the board through a radio with MeshCore's own firmware, and
+// again until there is an answer. See meshbbs-nano's docs/SYNC.md
+struct Phone {
+  World& w;
+  Person& p;
+  Chip &chip, &board;
+  int asked = 0, lost = 0;
+  uint32_t dice = 5;
+  string ask(string q) {
+    q.insert(0, 1, 0x42);
+    for (;;) {
+      // Three in ten get lost, on the way there or back
+      dice = dice * 1103515245 + 12345;
+      bool there = (dice >> 16) % 100 < 16, back = !there && (dice >> 20) % 100 < 17;
+      asked++;
+      lost += there || back;
+      p.status.clear();
+      uint32_t tag, wait;
+      chip.deaf = back;
+      board.deaf = there;
+      CHECK(p.sendRequest(*p.room(), (const uint8_t*)q.data(), q.size(), tag, wait) != MSG_SEND_FAILED);
+      w.pass(6000);
+      chip.deaf = board.deaf = false;
+      if (p.status.size() > 4 && memcmp(p.status.data(), &tag, 4) == 0) return p.status.substr(4);
+      CHECK(asked < 500);
+      if (asked >= 500) return "";
+    }
+  }
+  static uint32_t var(const string& a, size_t& at) {
+    uint32_t v = 0;
+    for (int i = 0; at < a.size(); i += 7) {
+      uint8_t b = a[at++];
+      v |= (b & 0x7Fu) << i;
+      if (b < 0x80) break;
+    }
+    return v;
+  }
+  /** \brief  Every text in a room, the newest first. */
+  std::vector<string> all(uint8_t room) {
+    std::vector<string> texts;
+    for (uint32_t to = 0;;) {
+      string q = {2, (char)room, 3};
+      uint32_t v = to;
+      do q += (char)((v & 0x7F) | (v > 0x7F ? 0x80 : 0)); while (v >>= 7);
+      q += '\0';
+      string a = ask(q);
+      CHECK(a[0] == 2);
+      if (a[0] != 2) return texts;
+      uint32_t id = 0;
+      for (size_t at = 2; at < a.size();) {
+        uint32_t step = var(a, at);
+        if (!step) break;
+        id = id ? id - step : step;
+        at++;               // by whom
+        var(a, at);         // when
+        uint8_t n = a[at++];
+        CHECK(n > 0 && n < 255);
+        texts.push_back(a.substr(at, n));
+        at += n;
+      }
+      if (!a[1]) return texts;
+      to = id - 1;
+    }
+  }
+};
+
 // Users get their messages without doing anything, whatever happens in between
 static void aMailbox() {
   World w;
@@ -920,6 +986,30 @@ static void aMailbox() {
   CHECK(chip.find("> chip 856015, 2048 KB, log 1 of 1016 KB in half ") == 0 && has(chip, "4 accounts, 0 errors"));
   CHECK(the_chip.misuses == 0);
 #endif
+  // The same messages for an app on a new phone, though three in ten packets get lost
+  Phone phone{w, user, two, mast};
+  string hello = phone.ask({1, 0});
+  CHECK(hello[0] == 1 && hello[1] == 1 && has(hello, "Casa") && has(hello, "Lobby"));
+  auto posts = phone.all(2);
+  CHECK(posts.size() > 5 && std::count(posts.begin(), posts.end(), "Last one") == 1 && std::count(posts.begin(), posts.end(), "Who was that?") == 1);
+  // What it writes is there once, also if only the answer got lost, and even if the
+  // board restarts before the app tries again
+  for (int i = 0; i < 12; i++) {
+    string text = "From the app " + std::to_string(i);
+    string a = phone.ask(string{4, 2, 0, (char)i, 1, 2, 3} + text);
+    CHECK(a[0] == 4 && a[1] == 0);
+    if (i % 3 == 0) {
+      restart();
+      CHECK(phone.ask(string{4, 2, 0, (char)i, 1, 2, 3} + text)[1] == 0);
+    }
+    w.pass(20000);
+  }
+  posts = phone.all(2);
+  for (int i = 0; i < 12; i++) CHECK(std::count(posts.begin(), posts.end(), "From the app " + std::to_string(i)) == 1);
+  CHECK(phone.lost > 4 && phone.asked < 60);
+  // The owner hears them by themselves
+  w.pass(600000);
+  CHECK(std::count(owner.got.begin(), owner.got.end(), "Guest: From the app 11") == 1);
   CHECK(mast.mistakes == 0);
 }
 

@@ -42,6 +42,9 @@ uint32_t bbs_accounts();
 uint32_t bbs_account(uint32_t i, uint8_t* key);
 uint32_t bbs_account_of(uint8_t* key, uint32_t len);
 /// When they last wrote something, by their own clock, or 0.
+/// An app asks for messages, see meshbbs-nano's docs/SYNC.md. The question is in
+/// bbs_input(), the answer in bbs_output(). Returns its length, or 0 for none.
+uint32_t bbs_ask(const uint8_t* key, uint32_t len, uint32_t sent, uint32_t most, uint64_t ms, uint32_t unix_time);
 uint32_t bbs_last_sent(const uint8_t* key);
 /// None of these dates is later than now after this.
 void bbs_forgive(uint32_t now);
@@ -67,6 +70,9 @@ struct BbsPrefs {
 class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   static const uint8_t NO_PATH = 0xFF, FRAME = 176, FRAMES = 6;
   static const uint8_t LOGIN_OK = 0, GET_STATUS = 1, KEEP_ALIVE = 2;   // see simple_room_server
+  // An app asks the board: see meshbbs-nano's docs/SYNC.md. More than that doesn't fit in
+  // the frame from the other radio to its phone
+  static const uint8_t ASK_BOARD = 0x42, ANSWER = 156, ANSWER_BY_FLOOD = 96;
   static const uint8_t MEMBER = 2, ADMIN = 3;                          // see ClientACL.h
   static const uint32_t REPLY_DELAY = 300, ACK_DELAY = 200;
 
@@ -495,6 +501,19 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     } else if (type == PAYLOAD_TYPE_REQ && len >= 5 && when > p.last_request) {
       p.last_request = when;
       p.used = ++_uses;
+      if (data[4] == ASK_BOARD) {
+        // By flood the answer also carries the way back
+        uint8_t r[4 + ANSWER];
+        memcpy(r, &when, 4);
+        size_t n = len - 5 < FRAME ? len - 5 : FRAME;
+        memcpy(bbs_input(), data + 5, n);
+        n = bbs_ask(p.id.pub_key, n, when, pkt->isRouteFlood() ? ANSWER_BY_FLOOD : ANSWER, _ms, getRTCClock()->getCurrentTime());
+        if (n == 0 || n > ANSWER) return;
+        memcpy(r + 4, bbs_output(), n);
+        _rest = 0;   // there may be a message to hand out now
+        answer(p, pkt, r, 4 + n);
+        return;
+      }
       if (tooMany(p)) return;
       if (data[4] == GET_STATUS) {
         uint8_t r[4 + sizeof(Stats)];
