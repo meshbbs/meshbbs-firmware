@@ -55,6 +55,10 @@ uint32_t bbs_set_log(uint32_t on);
 uint32_t bbs_channel(uint32_t n);
 uint32_t bbs_set_channel(uint32_t len, uint32_t what);
 uint32_t bbs_heard(uint32_t room, uint32_t len, uint64_t ms, uint32_t unix_time);
+/// Private messages between two people here, which this radio overhears and can't open.
+uint32_t bbs_between(uint32_t to, uint32_t from);
+uint32_t bbs_overheard(uint32_t len, uint32_t what, uint64_t ms, uint32_t unix_time);
+uint32_t bbs_locked(uint32_t id);
 /// Random bytes in bbs_input(), for the codes that link another radio to an account.
 void bbs_mix(uint32_t len);
 uint32_t bbs_last_sent(const uint8_t* key);
@@ -62,6 +66,9 @@ uint32_t bbs_last_sent(const uint8_t* key);
 void bbs_forgive(uint32_t now);
 }
 
+#ifndef BBS_OVERHEARD
+  #define BBS_OVERHEARD  12 // private messages between others that wait for a receipt
+#endif
 #ifndef BBS_PEOPLE
   #define BBS_PEOPLE  24    // logged in at the same time
 #endif
@@ -127,6 +134,17 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // For the board, which is slower than the radio. Handled in loop(), where
   // there is still enough of the stack left.
   struct Frame { uint8_t len, data[FRAME]; } _msgs[FRAMES], _news[FRAMES];
+  // Private messages from one person here to another. If the other radio doesn't confirm it,
+  // the board keeps it and tries again later. It's locked, so nobody can read it here
+  static const uint32_t WAIT_FOR_RECEIPT = 15000;
+  static const uint8_t AS_IT_IS = 0x7F;   // see say()
+  struct Overheard { uint8_t len, data[MAX_PACKET_PAYLOAD]; bool confirmed; uint32_t receipt, when; } _overheard[BBS_OVERHEARD] = {};
+  // The one that this radio sent again, and what to tell the board when it's confirmed
+  struct { uint8_t to, from; bool known; uint32_t receipt, when; } _again = {};
+  // Receipts come over other ways too, and count once
+  uint32_t _heard_receipts[8] = {};
+  uint8_t _next_receipt = 0;
+
   bool _knock = false;   // a message came that the board doesn't know about
   // What an app asked, for loop() too: the board needs 2 KB of stack for some answers, and
   // all of this radio's loop has 4. If another one comes before that, its app asks again
@@ -261,6 +279,8 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     _question.waiting = false;
     Person* p = find(_question.key, PUB_KEY_SIZE);
     if (!p) return;
+    // "Did you hear my message?" That may only just have come
+    if (_question.len > 1 && _question.text[0] == 10 && _question.text[1] == 200) handOver(p);
     memcpy(bbs_input(), _question.text, _question.len);
     // By flood the answer also carries the way back
     size_t n = bbs_ask(p->id.pub_key, _question.len, _question.when, _question.flood ? ANSWER_BY_FLOOD : ANSWER, _ms, getRTCClock()->getCurrentTime());
@@ -270,6 +290,71 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     memcpy(r + 4, bbs_output(), n);
     _rest = 0;   // there may be a message to hand out now
     answer(*p, _question.flood, _question.path, _question.path_len, r, 4 + n);
+  }
+
+  // Of several tries of the same message only the first block is different
+  void overhear(mesh::Packet* pkt) {
+    uint8_t n = pkt->payload_len;
+    const uint8_t* p = pkt->payload;
+    if (n < 4 + 16 || n > MAX_PACKET_PAYLOAD || (n - 4) % 16 != 0 || _seen.wasSeen(pkt) || !bbs_between(p[0], p[1])) return;
+    _seen.markSeen(pkt);   // it comes over other ways too, and this is not for us
+    Overheard* to = nullptr;
+    for (Overheard& o : _overheard) {
+      if (o.len == n && n > 20 && memcmp(o.data, p, 2) == 0 && memcmp(o.data + 20, p + 20, n - 20) == 0) to = &o;
+    }
+    for (Overheard& o : _overheard) if (!to && !o.len) to = &o;
+    if (!to) return;   // too much at once
+    bool confirmed = to->len && to->confirmed;
+    to->len = n;
+    memcpy(to->data, p, n);
+    to->confirmed = confirmed;
+    to->receipt = 0;
+    to->when = _ms;
+  }
+
+  // The number is readable in a receipt, but not for which message it is. By flood it is
+  // locked in a packet that says the way, and that one says between whom
+  void confirmed(mesh::Packet* pkt) {
+    const uint8_t* p = pkt->payload;
+    bool way = pkt->getPayloadType() == PAYLOAD_TYPE_PATH;
+    if (pkt->payload_len < 4 || pkt->getPayloadType() == PAYLOAD_TYPE_MULTIPART) return;
+    uint32_t receipt;
+    memcpy(&receipt, p, 4);
+    if (_again.receipt && _ms - _again.when < WAIT_FOR_RECEIPT && (way ? p[0] == _again.from && p[1] == _again.to : !_again.known || receipt == _again.receipt)) {
+      uint32_t done = _again.receipt;
+      _again.receipt = 0;
+      received((const uint8_t*)&done);
+      return;
+    }
+    if (!way) {
+      if (among(_acks, p)) return;   // for the board itself
+      for (uint32_t r : _heard_receipts) if (r == receipt) return;
+      _heard_receipts[_next_receipt++ % 8] = receipt;
+    }
+    Overheard* latest = nullptr;
+    int open = 0;
+    for (Overheard& o : _overheard) {
+      if (!o.len || o.confirmed || (way && (p[0] != o.data[1] || p[1] != o.data[0]))) continue;
+      open++;
+      if (!latest || o.when > latest->when) latest = &o;
+    }
+    if (!latest) return;
+    latest->confirmed = true;
+    if (!way && open == 1) latest->receipt = receipt;
+  }
+
+  // One that waited long enough, or all from the person whose app asks about them
+  bool __attribute__((noinline)) handOver(const Person* asks) {
+    for (Overheard& o : _overheard) {
+      if (!o.len || (asks ? !asks->id.isHashMatch(o.data + 1) : _ms - o.when < WAIT_FOR_RECEIPT)) continue;
+      memcpy(bbs_input(), &o.receipt, 4);
+      memcpy(bbs_input() + 4, o.data, o.len);
+      uint8_t n = o.len;
+      o.len = 0;
+      bbs_overheard(4 + n, (o.confirmed ? 1 : 0) | (asks ? 2 : 0), _ms, getRTCClock()->getCurrentTime());
+      if (!asks) return true;
+    }
+    return false;
   }
 
   void tell(const uint8_t* data, uint8_t len) {
@@ -349,16 +434,42 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     }
   }
 
+  // Command layout: 2, 127, attempt, number (4), key prefix (6). Something that this radio
+  // overheard goes out exactly as it was, so only the right radio can open it
+  void sayAgain(Person* to) {
+    uint32_t id;
+    memcpy(&id, _command + 3, 4);
+    uint32_t n = to ? bbs_locked(id) : 0;
+    mesh::Packet* pkt = n > 4 && n - 4 <= MAX_PACKET_PAYLOAD ? obtainNewPacket() : nullptr;
+    if (!pkt) {
+      uint8_t failed[2] = {1, 2};
+      tell(failed, 2);
+      return;
+    }
+    pkt->header = PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT;
+    pkt->payload_len = n - 4;
+    memcpy(pkt->payload, bbs_output() + 4, n - 4);
+    memcpy(&_again.receipt, bbs_output(), 4);
+    _again.known = _again.receipt != 0;
+    while (!_again.receipt) getRNG()->random((uint8_t*)&_again.receipt, 4);
+    _again.to = pkt->payload[0];
+    _again.from = pkt->payload[1];
+    _again.when = _ms;
+    sent(*to, pkt, _again.receipt);
+  }
+
   // Command layout: 2, type, attempt, time (4), key prefix (6), text. Somebody's
   // post is of the signed type, and says whose it is before the text (4)
   void say(uint8_t n) {
     bool post = _command[1] == TXT_TYPE_SIGNED_PLAIN;
-    uint8_t start = post ? 17 : 13;
+    bool again = _command[1] == AS_IT_IS;
+    uint8_t start = again ? 12 : post ? 17 : 13;
     Person* to = n > start ? find(_command + 7, 6) : nullptr;
     // Somebody with an account for whom there was no more space here
     uint8_t key[PUB_KEY_SIZE];
     memcpy(key, _command + 7, 6);
     if (!to && n > start && bbs_account_of(key, 6)) to = remember(key);
+    if (again) return sayAgain(to);
     size_t text = n > start ? n - start : 0;
     uint8_t d[9 + FRAME];
     memcpy(d, _command + 3, 4);
@@ -371,15 +482,20 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       tell(failed, 2);
       return;
     }
-    uint32_t& ack = _acks[_next_ack++ % 4];
+    uint32_t ack;
     mesh::Utils::sha256((uint8_t*)&ack, 4, d, 9 + text, to->id.pub_key, PUB_KEY_SIZE);
+    sent(*to, pkt, ack);
+  }
+
+  void sent(Person& to, mesh::Packet* pkt, uint32_t ack) {
+    _acks[_next_ack++ % 4] = ack;
     uint32_t air = _radio->getEstAirtimeFor(pkt->getRawLength());
-    bool flood = to->path_len == NO_PATH;
-    uint32_t wait = flood ? 500 + 16 * air : 500 + (6 * air + 250) * ((to->path_len & 63) + 1);
+    bool flood = to.path_len == NO_PATH;
+    uint32_t wait = flood ? 500 + 16 * air : 500 + (6 * air + 250) * ((to.path_len & 63) + 1);
     uint8_t f[10] = {6, flood};
     memcpy(f + 2, &ack, 4);
     memcpy(f + 6, &wait, 4);
-    deliver(*to, pkt, 0);
+    deliver(to, pkt, 0);
     _replies++;
     tell(f, sizeof(f));
   }
@@ -439,6 +555,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // with it, so don't spend power on it twice, least of all on signatures.
   mesh::DispatcherAction onRecvPacket(mesh::Packet* pkt) override {
     bool mine = false;
+    if (pkt->getPayloadType() == PAYLOAD_TYPE_ACK || pkt->getPayloadType() == PAYLOAD_TYPE_PATH) confirmed(pkt);
     switch (pkt->getPayloadType()) {
       case PAYLOAD_TYPE_ACK:
       case PAYLOAD_TYPE_MULTIPART:
@@ -449,6 +566,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       case PAYLOAD_TYPE_TXT_MSG:
       case PAYLOAD_TYPE_ANON_REQ:
         mine = pkt->payload_len > 0 && self_id.isHashMatch(pkt->payload);
+        if (!mine && pkt->getPayloadType() == PAYLOAD_TYPE_TXT_MSG) overhear(pkt);
         break;
       case PAYLOAD_TYPE_GRP_TXT: {
         mesh::GroupChannel c;
@@ -1004,7 +1122,10 @@ public:
   }
 
   /** \brief  True while something still has to be done, so not a good time to sleep. */
-  bool hasPendingWork() const { return _question.waiting || _log_wanted >= 0 || _channel.waiting || _forgive || _command_len > 0 || _knock || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0; }
+  bool hasPendingWork() const {
+    for (const Overheard& o : _overheard) if (o.len) return true;
+    return _question.waiting || _log_wanted >= 0 || _channel.waiting || _forgive || _command_len > 0 || _knock || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0;
+  }
 
   void loop() {
     mesh::Mesh::loop();
@@ -1050,6 +1171,8 @@ public:
       } else {
         tell(f.data, f.len);
       }
+    } else if (handOver(nullptr)) {
+      _rest = 0;
     } else if (ms - _ticked >= _rest) {
       _ticked = ms;
       obey(bbs_tick(_ms, getRTCClock()->getCurrentTime(), 1));

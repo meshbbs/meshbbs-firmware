@@ -123,7 +123,15 @@ struct Person : Parts, BaseChatMesh {
     return room();
   }
   void onContactPathUpdated(const ContactInfo&) override { }
-  void onMessageRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char* t) override { got.push_back(string("PLAIN ") + t); }
+  // As our app does: the same time and text is the same message, whichever try it was
+  std::vector<std::pair<uint32_t, string>> had_already;
+  int twice = 0;
+  void onMessageRecv(const ContactInfo&, mesh::Packet*, uint32_t when, const char* t) override {
+    std::pair<uint32_t, string> one = {when, t};
+    if (std::count(had_already.begin(), had_already.end(), one)) { twice++; return; }
+    had_already.push_back(one);
+    got.push_back(string("PLAIN ") + t);
+  }
   void onCommandDataRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char* t) override { cli.push_back(t); }
   void onCLICommandRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char*, char*) override { }
   void onSignedMessageRecv(const ContactInfo& from, mesh::Packet*, uint32_t when, const uint8_t* who, const char* t) override {
@@ -1196,6 +1204,220 @@ static void aMailbox() {
   CHECK(mast.mistakes == 0);
 }
 
+// Private messages go from radio to radio, and nobody uses the board on purpose. It only
+// keeps what it overheard, until the other one has it
+static void letters(bool neighbours) {
+  World w;
+  Chip mast(w.air), one(w.air), two(w.air), far(w.air);
+  SharedRadio radio(mast, false);
+  Repeater repeater(3, radio.host);
+  BoardPtr board(new TheBoard(radio));
+  Person bob(1, one), anna(2, two), stranger(8, far);
+  for (Person* p : {&bob, &anna}) { p->friends[0] = &bob; p->friends[1] = &anna; }
+  for (Chip* c : {&one, &two, &far}) inReach(mast, *c);
+  if (neighbours) inReach(one, two);
+  w.all = {[&] { repeater.loop(); }, [&] { if (board) board->loop(62.5, 8); }, [&] { bob.loop(); }, [&] { anna.loop(); }, [&] { stranger.loop(); }};
+  auto restart = [&] {
+    powerCut();
+    board.reset();
+    board.reset(new TheBoard(radio));
+  };
+  for (Person* p : {&bob, &anna, &stranger}) p->meet(*board);
+  CHECK(has(board->order("password s3cret"), "OK, on. Anybody"));
+  CHECK(w.logIn(bob, "s3cret") == 3 && has(w.ask(bob, "REGISTER Bob"), "sysop"));
+  CHECK(w.manage(bob, "set user.password ourhouse") == "OK");
+  CHECK(w.logIn(anna, "ourhouse") == 2 && has(w.ask(anna, "REGISTER Anna"), "Just write"));
+  auto contact = [](Person& of, Person& who) {
+    ContactInfo* c = of.lookupContactByPubKey(who.self_id.pub_key, PUB_KEY_SIZE);
+    if (c) return c;
+    ContactInfo n = {};
+    n.id = who.self_id;
+    n.type = ADV_TYPE_CHAT;
+    n.out_path_len = OUT_PATH_UNKNOWN;
+    strcpy(n.name, "somebody");
+    CHECK(of.addContact(n));
+    return of.lookupContactByPubKey(who.self_id.pub_key, PUB_KEY_SIZE);
+  };
+  contact(bob, anna);
+  contact(anna, bob);
+  // As an app does it: a few tries, the last one by flood. Returns whether the radio confirmed
+  auto write = [&](Person& from, Person& to, const string& text) {
+    int had = from.receipts;
+    uint32_t when = from.rtc.getCurrentTimeUnique();
+    for (int i = 0; i < 4 && from.receipts == had; i++) {
+      if (i == 3) contact(from, to)->out_path_len = OUT_PATH_UNKNOWN;
+      CHECK(from.sendMessage(*contact(from, to), when, i, text.c_str(), from.ack, from.wait) != MSG_SEND_FAILED);
+      w.pass(6000);
+    }
+    return from.receipts > had;
+  };
+  auto off = [&](Person& p, Chip& c) { c.deaf = true; p.tables = SimpleMeshTables(); };
+  auto times = [&](Person& p, const string& text) { return std::count(p.got.begin(), p.got.end(), "PLAIN " + text); };
+  w.pass(3 * 3600000);
+
+  // Both are there. The board has nothing to do, now or later
+  int before = mast.sent;
+  CHECK(write(bob, anna, "Are you there?") && write(anna, bob, "Yes, I am here"));
+  int used = mast.sent - before;
+  w.pass(5 * 3600000);
+  CHECK(times(anna, "Are you there?") == 1 && times(bob, "Yes, I am here") == 1);
+  CHECK(mast.sent == before + used);
+
+  // Anna's radio is off, and nobody does anything. It arrives, once, and Bob's radio knows
+  off(anna, two);
+  int receipts = bob.receipts;
+  CHECK(!write(bob, anna, "Bring a spoon, please"));
+  w.pass(1800000);
+  two.deaf = false;
+  w.pass(4000000);
+  CHECK(times(anna, "Bring a spoon, please") == 1 && bob.receipts == receipts + 1);
+  w.pass(10 * 3600000);
+  CHECK(times(anna, "Bring a spoon, please") == 1);
+  // The other way round, as long as a message can be, and the board restarts in between
+  off(bob, one);
+  string longest = string(150, 'x') + " the end";
+  CHECK(!write(anna, bob, longest));
+  w.pass(60000);
+  restart();
+  w.pass(1800000);
+  one.deaf = false;
+  w.pass(4000000);
+  CHECK(times(bob, longest) == 1);
+  // At the first sign of life it comes at once
+  off(anna, two);
+  for (string t : {"One", "Two", "Something longer than that", "Four"}) CHECK(!write(bob, anna, t));
+  w.pass(600000);
+  two.deaf = false;
+  anna.got.clear();
+  CHECK(w.logIn(anna, "") == 2);
+  w.pass(60000);
+  // In which order doesn't matter, because the app goes by the time that is in them
+  std::sort(anna.got.begin(), anna.got.end());
+  CHECK(anna.got == (std::vector<string>{"PLAIN Four", "PLAIN One", "PLAIN Something longer than that", "PLAIN Two"}));
+  // Bob doesn't hear the receipt, but the board does: it's there, so nobody sends it again
+  before = mast.sent;
+  if (!neighbours) {
+    CHECK(bob.sendMessage(*contact(bob, anna), bob.rtc.getCurrentTimeUnique(), 0, "Did you get this?", bob.ack, bob.wait) != MSG_SEND_FAILED);
+    w.pass(300);
+    one.deaf = true;
+    w.pass(20000);
+    one.deaf = false;
+    int until_now = mast.sent;
+    w.pass(5 * 3600000);
+    CHECK(times(anna, "Did you get this?") == 1 && mast.sent == until_now);
+  }
+
+  // Now with our app, which says what it has
+  Phone hers{w, anna, two, mast}, his{w, bob, one, mast};
+  struct Entry { uint32_t id; int from, to, state; uint32_t receipt; };
+  auto number = [](uint32_t v) {
+    string q;
+    do q += (char)((v & 0x7F) | (v > 0x7F ? 0x80 : 0)); while (v >>= 7);
+    return q;
+  };
+  auto queue = [&](Phone& phone) {
+    std::vector<Entry> all;
+    for (uint32_t to = 0;;) {
+      string a = phone.ask(string{2, (char)200, 0} + number(to));
+      CHECK(a[0] == 2);
+      uint32_t id = 0;
+      for (size_t at = 2; at < a.size();) {
+        uint32_t step = Phone::var(a, at);
+        if (!step) break;
+        Entry e = {id = id ? id - step : step, (uint8_t)a[at], (uint8_t)a[at + 1], (uint8_t)a[at + 2], 0};
+        at += 3;
+        Phone::var(a, at);
+        memcpy(&e.receipt, a.data() + at + 1, 4);
+        at += 5;
+        all.push_back(e);
+      }
+      if (a[0] != 2 || a[1] == 0 || id < 2) return all;
+      to = id - 1;
+    }
+  };
+  CHECK(has(hers.ask({1, 0, 1}), "Lobby") && has(his.ask({1, 0, 1}), "Lobby"));
+  CHECK(!has(hers.ask({1, 0, 1}), "Queue"));
+  // Her radio has it, but not her app yet
+  CHECK(write(bob, anna, "Is your phone near?"));
+  w.pass(30000);
+  std::vector<Entry> waits = queue(hers);
+  CHECK(has(hers.ask({1, 0, 1}), "Queue") && waits.size() == 1);
+  CHECK(waits.size() == 1 && waits[0].from == 0 && waits[0].to == 1 && (waits[0].state & 1) == 1);
+  CHECK(queue(his).size() == 1);
+  before = mast.sent;
+  w.pass(5 * 3600000);
+  CHECK(mast.sent == before);
+  // The radio went off before the phone came. The app asks for it, and gets it from the radio
+  anna.got.clear();
+  anna.had_already.clear();   // the phone never got it
+  anna.tables = SimpleMeshTables();
+  uint32_t id = waits.empty() ? 0 : waits[0].id;
+  hers.ask(string{2, (char)200, 8, 0, 1} + string((const char*)&id, 4));
+  w.pass(60000);
+  CHECK(times(anna, "Is your phone near?") == 1);
+  // Bob can't take it away from her. She can, and then he knows that she has it
+  CHECK(his.ask(string{11, 1} + number(id))[1] == 0 && queue(hers).size() == 1);
+  hers.ask(string{11, 1} + number(id));
+  CHECK(queue(hers).empty() && queue(his).empty());
+
+  // His app had no receipt, and asks
+  off(anna, two);
+  CHECK(!write(bob, anna, "Call me"));
+  uint32_t receipt = bob.ack;
+  string question = string{10, (char)200, 1} + string((const char*)&receipt, 4) + '\4';
+  w.pass(20000);
+  CHECK(queue(his).size() == 4);   // so short that the board can't know that it's one message
+  CHECK(his.ask(question)[1] == 0 && his.ask(question)[1] == 0);
+  waits = queue(his);
+  CHECK(waits.size() == 1 && waits[0].receipt == receipt && waits[0].state == 2);
+  // The board didn't hear this one, so he has to send it again
+  mast.deaf = true;
+  bob.sendMessage(*contact(bob, anna), bob.rtc.getCurrentTimeUnique(), 0, "The board is asleep", bob.ack, bob.wait);
+  w.pass(20000);
+  mast.deaf = false;
+  receipt = bob.ack;
+  question = string{10, (char)200, 1} + string((const char*)&receipt, 4);
+  CHECK(his.ask(question)[1] == 7 && queue(his).size() == 1);
+  CHECK(his.ask(string{10, (char)200, 9, 1, 2, 3, 4})[1] == 4);
+  // Nor does the way of the receipt matter, now that everybody knows its number
+  two.deaf = false;
+  w.pass(5 * 3600000);
+  CHECK(times(anna, "Call me") == 1);
+  waits = queue(hers);
+  CHECK(waits.size() == 1 && waits[0].state == 3);
+  hers.ask(string{11, 1} + number(waits.empty() ? 0 : waits[0].id));
+
+  // Somebody makes up packets that look as if they were from Bob, to fill up the board
+  off(anna, two);
+  for (int i = 0; i < 60; i++) {
+    mesh::Packet* pkt = stranger.obtainNewPacket();
+    pkt->header = PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT;
+    pkt->payload_len = 4 + 16 * 3;
+    stranger.rng.random(pkt->payload, pkt->payload_len);
+    pkt->payload[0] = anna.self_id.pub_key[0];
+    pkt->payload[1] = bob.self_id.pub_key[0];
+    stranger.sendFlood(pkt);
+    w.pass(20000);
+  }
+  CHECK(queue(his).size() <= 20);
+  // A real one still gets through, because his app says that it is one
+  CHECK(!write(bob, anna, "This one is real"));
+  receipt = bob.ack;
+  CHECK(his.ask(string{10, (char)200, 1} + string((const char*)&receipt, 4))[1] == 0);
+  two.deaf = false;
+  anna.got.clear();
+  uint32_t aired = mast.aired;
+  w.pass(24 * 3600000);
+  CHECK(times(anna, "This one is real") == 1 && anna.got.size() == 1);
+  CHECK(mast.aired - aired < 24 * 3600000 / 100);
+#ifndef BBS_FILES
+  // Nothing of it can be read on the chip
+  string chip((const char*)the_chip.all.data(), the_chip.all.size());
+  for (const char* text : {"spoon", "the end", "Something longer", "Call me", "is real"}) CHECK(!has(chip, text));
+  CHECK(has(chip, "Anna"));
+#endif
+}
+
 int main(int argc, char** argv) {
   string what = argc > 1 ? argv[1] : "";
   if (what == "handheld") inAHandheld(false);
@@ -1203,6 +1425,8 @@ int main(int argc, char** argv) {
   else if (what == "region") inAHandheld(true, true);
   else if (what == "repeater") inARepeater();
   else if (what == "mailbox") aMailbox();
+  else if (what == "letters") letters(false);
+  else if (what == "neighbours") letters(true);
 #ifdef BBS_FILES
   else if (what == "menu") fromTheMenu();
 #endif
