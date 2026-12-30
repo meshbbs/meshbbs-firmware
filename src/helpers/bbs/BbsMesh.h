@@ -9,15 +9,18 @@
 #include <Mesh.h>
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/ReplyEchoGuard.h>
+#include "BbsRandom.h"
 #include "SharedRadio.h"
 #include "../../../examples/simple_repeater/RateLimiter.h"
 #include <helpers/TransportKeyStore.h>
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/UTF8Helpers.h>
+#include <ctype.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 extern "C" {
 uint8_t* bbs_input();
@@ -49,7 +52,9 @@ uint32_t bbs_ask(const uint8_t* key, uint32_t len, uint32_t sent, uint32_t most,
 /// what was heard there, with its date first, in bbs_input().
 uint32_t bbs_logs();
 uint32_t bbs_set_log(uint32_t on);
-uint32_t bbs_heard(uint32_t len, uint64_t ms, uint32_t unix_time);
+uint32_t bbs_channel(uint32_t n);
+uint32_t bbs_set_channel(uint32_t len, uint32_t what);
+uint32_t bbs_heard(uint32_t room, uint32_t len, uint64_t ms, uint32_t unix_time);
 /// Random bytes in bbs_input(), for the codes that link another radio to an account.
 void bbs_mix(uint32_t len);
 uint32_t bbs_last_sent(const uint8_t* key);
@@ -80,8 +85,9 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // An app asks the board: see meshbbs-nano's docs/SYNC.md. More than that doesn't fit in
   // the frame from the other radio to its phone
   static const uint8_t ASK_BOARD = 0x42, ANSWER = 156, ANSWER_BY_FLOOD = 96;
-  // In _news, not from the radio: something was said on #Public
-  static const uint8_t ON_PUBLIC = 0xFE;
+  // In _news, not from the radio: something was said on a channel. Then follows its room
+  static const uint8_t ON_CHANNEL = 0xFE;
+  static const uint8_t CHANNELS = 5;
   static const uint8_t MEMBER = 2, ADMIN = 3;                          // see ClientACL.h
   static const uint32_t REPLY_DELAY = 300, ACK_DELAY = 200;
 
@@ -131,6 +137,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   } _question = {};
   // The same for what admins want: start or stop the log, forgive wrong clocks
   int8_t _log_wanted = -1;
+  struct { bool waiting; uint8_t what, len, text[16 + 16]; } _channel = {};   // for bbs_set_channel
   uint32_t _forgive = 0;
   uint8_t _msg_first = 0, _msg_count = 0, _news_first = 0, _news_count = 0;
 
@@ -445,7 +452,8 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
         break;
       case PAYLOAD_TYPE_GRP_TXT: {
         mesh::GroupChannel c;
-        mine = pkt->payload_len > 0 && searchChannelsByHash(pkt->payload, &c, 1) == 1 && isFromHere(pkt);
+        // Of a private channel all, of the others only what belongs here
+        mine = pkt->payload_len > 0 && (channelsBy(pkt->payload, &c, 1, true) > 0 || (channelsBy(pkt->payload, &c, 1, false) > 0 && isFromHere(pkt)));
         break;
       }
     }
@@ -637,32 +645,97 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // few repeaters at most
   static const uint8_t NEAR = 3;
   bool isFromHere(mesh::Packet* pkt) {
-    if (pkt->getRouteType() == ROUTE_TYPE_TRANSPORT_FLOOD) {
+    if (pkt->getRouteType() == ROUTE_TYPE_TRANSPORT_FLOOD && pkt->transport_codes[0]) {
       TransportKey ours;
       return scopeFor(pkt, ours) && ours.calcTransportCode(pkt) == pkt->transport_codes[0];
     }
     return !pkt->isRouteFlood() || pkt->getPathHashCount() <= NEAR;
   }
 
-  // Only for a log of #Public, which is off unless an admin switches it on. Its key is in
-  // every app, so this is nothing that others couldn't read
-  int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int most) override {
-    static const uint8_t KEY[16] = {0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72};
-    if (most < 1 || !bbs_logs()) return 0;
-    mesh::GroupChannel& c = channels[0];
-    memset(c.secret, 0, sizeof(c.secret));
-    memcpy(c.secret, KEY, sizeof(KEY));
-    mesh::Utils::sha256(c.hash, sizeof(c.hash), KEY, sizeof(KEY));
-    return memcmp(hash, c.hash, sizeof(c.hash)) == 0;
+  // The channels that an admin wants the board to remember, none unless they say so. Those
+  // that only users see, or the others
+  int channelsBy(const uint8_t* hash, mesh::GroupChannel found[], int most, bool hidden) {
+    int count = 0;
+    for (uint32_t i = 0; i < CHANNELS && count < most; i++) {
+      uint32_t is = bbs_channel(i);
+      if (!is || (is >> 8 & 1) != hidden) continue;
+      mesh::GroupChannel& c = found[count];
+      memset(c.secret, 0, sizeof(c.secret));
+      memcpy(c.secret, bbs_output(), 16);
+      mesh::Utils::sha256(c.hash, sizeof(c.hash), c.secret, 16);
+      count += memcmp(hash, c.hash, sizeof(c.hash)) == 0;
+    }
+    return count;
   }
-  void onGroupDataRecv(mesh::Packet*, uint8_t type, const mesh::GroupChannel&, uint8_t* data, size_t len) override {
+  int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel found[], int most) override {
+    int count = channelsBy(hash, found, most, true);
+    return count + channelsBy(hash, found + count, most - count, false);
+  }
+  void onGroupDataRecv(mesh::Packet* pkt, uint8_t type, const mesh::GroupChannel& channel, uint8_t* data, size_t len) override {
     // The date, what kind of text, and "name: text"
     if (type != PAYLOAD_TYPE_GRP_TXT || len < 6 || (data[4] >> 2) != 0) return;
-    size_t n = len - 5 < FRAME - 5 ? len - 5 : FRAME - 5;
-    Frame f = {(uint8_t)(5 + n), {ON_PUBLIC}};
-    memcpy(f.data + 1, data, 4);
-    memcpy(f.data + 5, data + 5, n);
-    push(_news, _news_first, _news_count, f);
+    for (uint32_t i = 0; i < CHANNELS; i++) {
+      uint32_t is = bbs_channel(i);
+      if (!is || memcmp(channel.secret, bbs_output(), 16) != 0 || (!(is >> 8 & 1) && !isFromHere(pkt))) continue;
+      size_t n = len - 5 < FRAME - 6 ? len - 5 : FRAME - 6;
+      Frame f = {(uint8_t)(6 + n), {ON_CHANNEL, (uint8_t)is}};
+      memcpy(f.data + 2, data, 4);
+      memcpy(f.data + 6, data + 5, n);
+      push(_news, _news_first, _news_count, f);
+      return;
+    }
+  }
+
+  // "channel <name>" from an admin. With a # in front the key comes from the name, as in
+  // every app. Any other gets a new key, and only users of the board see it
+  void setChannel(const char* name, char* reply, size_t most) {
+    size_t n = strlen(name);
+    bool open = name[0] == '#';
+    uint8_t what = open ? 1 : 2;
+    if (n > 16) n = 16;   // which is too long, and the board says so
+    if (open) mesh::Utils::sha256(_channel.text, 16, (const uint8_t*)name, n);
+    else bbsRandom(*getRNG(), _channel.text, 16);
+    memcpy(_channel.text + 16, name, n);
+    memcpy(bbs_input(), _channel.text, 16 + n);
+    uint32_t there = bbs_set_channel(16 + n, what + 16);
+    if (!there) {
+      snprintf(reply, most, "Error, 1 to 15 letters without spaces, a name of its own, and %u channels at most", CHANNELS - 1);
+      return;
+    }
+    _channel.what = what;
+    _channel.len = 16 + n;
+    _channel.waiting = true;
+    int at = snprintf(reply, most, there == 2 && !open ? "OK, with a new key: " : "OK: ");
+    linkTo(_channel.text, name, n, reply + at, most - at);
+  }
+  // What the MeshCore app takes, also as a QR code
+  static void linkTo(const uint8_t* key, const char* name, size_t n, char* to, size_t most) {
+    size_t at = snprintf(to, most, "meshcore://channel/add?name=");
+    for (size_t i = 0; i < n && at + 4 + 8 + 32 < most; i++) {
+      bool plain = isalnum((unsigned char)name[i]) || name[i] == '-' || name[i] == '_' || name[i] == '.';
+      at += snprintf(to + at, most - at, plain ? "%c" : "%%%02X", (unsigned char)name[i]);
+    }
+    if (at + 8 + 32 >= most) return;
+    at += snprintf(to + at, most - at, "&secret=");
+    for (int i = 0; i < 16; i++) at += snprintf(to + at, most - at, "%02x", key[i]);
+  }
+  void getChannel(const char* name, char* reply, size_t most) {
+    size_t at = snprintf(reply, most, *name ? "??: no such channel" : "> none");
+    bool any = false;
+    for (uint32_t i = 0; i < CHANNELS; i++) {
+      uint32_t is = bbs_channel(i), n = is >> 16;
+      const char* here = (const char*)bbs_output() + 16;
+      if (!is) continue;
+      if (*name && strlen(name) == n && strncasecmp(name, here, n) == 0) {
+        at = snprintf(reply, most, "> ");
+        linkTo(bbs_output(), here, n, reply + at, most - at);
+        return;
+      } else if (!*name && (!any || at < most)) {
+        at = any ? at : 0;
+        at += snprintf(reply + at, most - at, "%s%.*s%s", any ? ", " : "> ", (int)n, here, is >> 8 & 1 ? " (private)" : "");
+        any = true;
+      }
+    }
   }
 
   // For the statistics: only what goes through the network, never what it says
@@ -877,6 +950,21 @@ public:
       _log_wanted = c[16] == 'n';
       changed = true;
       snprintf(reply, most, "OK");
+    } else if (strncmp(c, "set channel ", 12) == 0) {
+      setChannel(c + 12, reply, most);
+      changed = _channel.waiting;
+    } else if (strncmp(c, "del channel ", 12) == 0) {
+      size_t n = strlen(c + 12) < 16 ? strlen(c + 12) : 16;
+      memcpy(_channel.text + 16, c + 12, n);
+      memcpy(bbs_input(), _channel.text, 16 + n);
+      changed = _channel.waiting = bbs_set_channel(16 + n, 16) > 0;
+      _channel.what = 0;
+      _channel.len = 16 + n;
+      snprintf(reply, most, changed ? "OK, what is there stays until it is too old" : "Error, no such channel");
+    } else if (strcmp(c, "get channels") == 0) {
+      getChannel("", reply, most);
+    } else if (strncmp(c, "get channel ", 12) == 0) {
+      getChannel(c + 12, reply, most);
     } else if (strcmp(c, "get public.log") == 0) {
       snprintf(reply, most, "> %s", (_log_wanted < 0 ? bbs_logs() : _log_wanted) ? "on" : "off");
     } else if ((strncmp(c, "set save", 8) == 0 || strcmp(c, "get save") == 0) && !savesTogether()) {
@@ -902,7 +990,7 @@ public:
     } else if (strcmp(c, "ver") == 0) {
       snprintf(reply, most, "MeshBBS");
     } else if (strcmp(c, "help") == 0) {
-      snprintf(reply, most, "Board: password, advert, get/set name, welcome, owner.info, user.password, guest.password, public.log, save, set save.low, save.volts. Radio: own admin page.");
+      snprintf(reply, most, "Board: password, advert, get/set name, welcome, owner.info, user.password, guest.password, public.log, save, save.low, save.volts, channel. Radio: admin page.");
     // The app's pages ask for more than a board has, and show whatever comes back.
     // So this is what MeshCore says to something it doesn't know
     } else if (strncmp(c, "get ", 4) == 0) {
@@ -916,7 +1004,7 @@ public:
   }
 
   /** \brief  True while something still has to be done, so not a good time to sleep. */
-  bool hasPendingWork() const { return _question.waiting || _log_wanted >= 0 || _forgive || _command_len > 0 || _knock || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0; }
+  bool hasPendingWork() const { return _question.waiting || _log_wanted >= 0 || _channel.waiting || _forgive || _command_len > 0 || _knock || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0; }
 
   void loop() {
     mesh::Mesh::loop();
@@ -937,6 +1025,11 @@ public:
       bbs_set_log(_log_wanted);
       _log_wanted = -1;
     }
+    if (_channel.waiting) {
+      memcpy(bbs_input(), _channel.text, _channel.len);
+      bbs_set_channel(_channel.len, _channel.what);
+      _channel.waiting = false;
+    }
     if (_forgive) bbs_forgive(_forgive);
     _forgive = 0;
     if (_command_len > 0) {
@@ -951,9 +1044,9 @@ public:
       Frame& f = _news[_news_first];
       _news_first = (_news_first + 1) % FRAMES;
       _news_count--;
-      if (f.data[0] == ON_PUBLIC) {
-        memcpy(bbs_input(), f.data + 1, f.len - 1);
-        bbs_heard(f.len - 1, _ms, getRTCClock()->getCurrentTime());
+      if (f.data[0] == ON_CHANNEL) {
+        memcpy(bbs_input(), f.data + 2, f.len - 2);
+        bbs_heard(f.data[1], f.len - 2, _ms, getRTCClock()->getCurrentTime());
       } else {
         tell(f.data, f.len);
       }

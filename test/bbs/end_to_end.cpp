@@ -17,6 +17,7 @@ static uint32_t real_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet) { wok
 #include <memory>
 #include <string>
 #include <algorithm>
+#include <map>
 #include <vector>
 
 using std::string;
@@ -1028,11 +1029,11 @@ static void aMailbox() {
   CHECK(phone.lost > 4 && phone.asked < 60);
   // #Public: nothing is written down until an admin wants it, and nobody gets it unasked
   // With a region, or without one over so many repeaters
-  auto say = [&](const string& text, const char* region = nullptr, int hops = 0) {
-    static const uint8_t KEY[16] = {0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72};
+  const string PUBLIC = "8b3387e9c5cdea6ac9e5edbaa115cd72";
+  auto say = [&](const string& text, const char* region = nullptr, int hops = 0, string key = "") {
     mesh::GroupChannel c = {};
-    memcpy(c.secret, KEY, 16);
-    mesh::Utils::sha256(c.hash, sizeof(c.hash), KEY, 16);
+    mesh::Utils::fromHex(c.secret, 16, (key.empty() ? PUBLIC : key).c_str());
+    mesh::Utils::sha256(c.hash, sizeof(c.hash), c.secret, 16);
     uint32_t when = user.rtc.getCurrentTimeUnique();
     string d((const char*)&when, 4);
     d += '\0';
@@ -1090,6 +1091,62 @@ static void aMailbox() {
   CHECK(w.logIn(owner, "s3cret") == 3);
   CHECK(w.manage(owner, "set public.log off") == "OK");
   say("Zoe: nobody writes this down");
+  // Channels that look like any other in the normal app, and the board remembers them
+  auto key_in = [](const string& link) {
+    size_t at = link.find("&secret=");
+    return at == string::npos ? "" : link.substr(at + 8);
+  };
+  auto rooms_of = [&](const string& hello) {
+    std::map<string, int> all;
+    for (size_t at = 11; at + 5 < hello.size();) {
+      int room = (uint8_t)hello[at], n = at + 2;
+      for (int i = 0; i < 3; i++) while (hello[n++] & 0x80);
+      string name = hello.substr(n + 1, (uint8_t)hello[n]);
+      if (name.empty()) break;
+      all[name] = room;
+      at = n + 1 + name.size();
+    }
+    return all;
+  };
+  CHECK(w.manage(owner, "get channels") == "> none");
+  string made = w.manage(owner, "set channel boat");
+  CHECK(has(made, "OK: meshcore://channel/add?name=boat&secret=") && key_in(made).size() == 32);
+  // The key comes from the name, as in every app: SHA-256, which this simulation only pretends
+  uint8_t from_name[16];
+  char tag_key[33] = {};
+  mesh::Utils::sha256(from_name, 16, (const uint8_t*)"#test", 5);
+  mesh::Utils::toHex(tag_key, from_name, 16);
+  string tag = w.manage(owner, "set channel #test");
+  CHECK(has(tag, "OK: meshcore://channel/add?name=%23test&secret=") && strcasecmp(key_in(tag).c_str(), tag_key) == 0);
+  CHECK(w.manage(owner, "get channels") == "> boat (private), #test");
+  CHECK(w.manage(owner, "get channel boat") == "> meshcore://channel/add?name=boat&secret=" + key_in(made));
+  for (const char* no : {"set channel Lobby", "set channel two words", "set channel sixteen-letters!", "del channel nothing"}) CHECK(has(w.manage(owner, no), "Error, "));
+  auto names = rooms_of(phone.ask({1, 0}));
+  CHECK(names.count("boat") && names.count("#test") && names["boat"] != names["#test"]);
+  // The app gets the key by itself, and finds what its own radio missed
+  string key = phone.ask({9, (char)names["boat"]});
+  char hex[33] = {};
+  mesh::Utils::toHex(hex, (const uint8_t*)key.data() + 1, 16);
+  CHECK(key[0] == 9 && strcasecmp(key_in(made).c_str(), hex) == 0);
+  say("Zoe: who takes the boat on Sunday?", "elsewhere", 12, key_in(made));
+  say("Zoe: the wrong key", nullptr, 0, "000102030405060708090a0b0c0d0e0f");
+  say("Zoe: from here", nullptr, 0, tag_key);
+  say("Zoe: from far away", nullptr, 9, tag_key);
+  auto on = [&](const char* name) { return phone.all(names[name]); };
+  CHECK(on("boat") == std::vector<string>{"Zoe: who takes the boat on Sunday?"} && on("#test") == std::vector<string>{"Zoe: from here"});
+  restart();
+  CHECK(on("boat").size() == 1 && on("#test").size() == 1);
+  CHECK(w.logIn(owner, "s3cret") == 3);
+  // Somebody had to go: a new key, and the old one is only noise
+  string again = w.manage(owner, "set channel boat");
+  CHECK(has(again, "OK, with a new key: ") && key_in(again).size() == 32 && key_in(again) != key_in(made));
+  say("Zoe: am I still here?", nullptr, 0, key_in(made));
+  say("Zoe: now it works", nullptr, 0, key_in(again));
+  CHECK(on("boat").size() == 2 && !has(on("boat")[0] + on("boat")[1], "still here"));
+  CHECK(has(w.manage(owner, "del channel boat"), "OK, ") && w.manage(owner, "get channels") == "> #test");
+  say("Zoe: is anybody there?", nullptr, 0, key_in(again));
+  CHECK(on("boat").size() == 2 && w.manage(owner, "get channel boat") == "??: no such channel");
+  CHECK(has(w.manage(owner, "del channel #test"), "OK, "));
   CHECK(phone.all(log).size() == 6);
   // A second radio for the same person, though nobody lets it in: the code is enough
   Person second(7, many);
