@@ -28,6 +28,7 @@ private:
   static const uint8_t VERSION = 3;
   static constexpr const char* FILE_NAME = "/bbs_prefs";
   static constexpr const char* WELCOME_NAME = "/bbs_welcome";
+  static constexpr const char* OWNER_NAME = "/bbs_owner";
 
   SharedRadio& _shared;
   FILESYSTEM* _fs = nullptr;
@@ -97,24 +98,27 @@ private:
     f.close();
   }
 
-  void loadWelcome() {
-    File f = _fs->open(WELCOME_NAME, FILE_O_READ);
+  // The owner's own words. Not with the settings, so that older versions can still
+  // read those
+  void loadText(const char* name, char* text, size_t room) {
+    File f = _fs->open(name, FILE_O_READ);
     if (!f) return;
-    int n = f.read((uint8_t*)welcome, sizeof(welcome) - 1);
-    welcome[n > 0 ? n : 0] = 0;
+    int n = f.read((uint8_t*)text, room - 1);
+    text[n > 0 ? n : 0] = 0;
+    f.close();
+  }
+  void saveText(const char* name, const char* text) {
+    _fs->remove(name);
+    if (!text[0]) return;
+    File f = _fs->open(name, FILE_O_WRITE);
+    if (!f) return;
+    f.write((uint8_t*)text, strlen(text));
     f.close();
   }
 
 protected:
-  // Not with the settings, so that older versions can still read those
-  void saveWelcome() override {
-    _fs->remove(WELCOME_NAME);
-    if (!welcome[0]) return;
-    File f = _fs->open(WELCOME_NAME, FILE_O_WRITE);
-    if (!f) return;
-    f.write((uint8_t*)welcome, strlen(welcome));
-    f.close();
-  }
+  void saveWelcome() override { saveText(WELCOME_NAME, welcome); }
+  void saveOwnerInfo() override { saveText(OWNER_NAME, owner_info); }
   void savePrefs() override {
     _fs->remove(FILE_NAME);
     File f = _fs->open(FILE_NAME, FILE_O_WRITE);
@@ -159,7 +163,8 @@ public:
     prefs.low_battery = 3500;
     snprintf(prefs.name, sizeof(prefs.name), "MeshBBS %02X%02X", self_id.pub_key[0], self_id.pub_key[1]);
     loadPrefs();
-    loadWelcome();
+    loadText(WELCOME_NAME, welcome, sizeof(welcome));
+    loadText(OWNER_NAME, owner_info, sizeof(owner_info));
     _shared.ear = this;
     if (isOn() && !start()) _shared.setGuestOn(false);
     if (!isOn()) _store.rest();

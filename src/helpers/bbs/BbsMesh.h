@@ -541,6 +541,7 @@ protected:
   /** \brief  `prefs` changed: keep them. */
   virtual void savePrefs() = 0;
   virtual void saveWelcome() = 0;
+  virtual void saveOwnerInfo() = 0;
   /** \brief  Has to be said again whenever the board starts. */
   void greet() {
     size_t n = strlen(welcome);
@@ -553,6 +554,7 @@ protected:
 public:
   BbsPrefs prefs = {};
   char welcome[101] = {};   // for newcomers. Empty: the usual words
+  char owner_info[120] = {};   // as the app sends it, with | between lines
 
   BbsMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::PacketManager& mgr, mesh::MeshTables& tables)
     : mesh::Mesh(radio, ms, rng, rtc, mgr, tables), _board(board) { }
@@ -601,6 +603,10 @@ public:
       }
     } else if (strcmp(c, "get welcome") == 0) {
       snprintf(reply, most, "> %s", welcome);
+    } else if (strncmp(c, "set owner.info", 14) == 0 && (c[14] == ' ' || !c[14])) {
+      if (set(owner_info, sizeof(owner_info), c[14] ? c + 15 : "", reply, most)) saveOwnerInfo();
+    } else if (strcmp(c, "get owner.info") == 0) {
+      snprintf(reply, most, "> %s", owner_info);
     } else if ((strncmp(c, "set save", 8) == 0 || strcmp(c, "get save") == 0) && !savesTogether()) {
       snprintf(reply, most, "This board saves everything at once");
     } else if (strncmp(c, "set save ", 9) == 0 || strncmp(c, "set save.low ", 13) == 0) {
@@ -622,8 +628,16 @@ public:
       snprintf(reply, most, "OK - Advert sent");
     } else if (strcmp(c, "ver") == 0) {
       snprintf(reply, most, "MeshBBS");
+    } else if (strcmp(c, "help") == 0) {
+      snprintf(reply, most, "Board: password, advert, get/set name, welcome, owner.info, guest.password, save, set save.low, save.volts. The radio has its own admin page.");
+    // The app's pages ask for more than a board has, and show whatever comes back.
+    // So this is what MeshCore says to something it doesn't know
+    } else if (strncmp(c, "get ", 4) == 0) {
+      snprintf(reply, most, "??: %s", c + 4);
+    } else if (strncmp(c, "set ", 4) == 0) {
+      snprintf(reply, most, "unknown config: %s", c + 4);
     } else {
-      snprintf(reply, most, "Board: password, advert, get/set name, welcome, guest.password, save, set save.low, save.volts. The radio has its own admin page.");
+      snprintf(reply, most, "Unknown command. For a list: help");
     }
     if (changed) savePrefs();
   }

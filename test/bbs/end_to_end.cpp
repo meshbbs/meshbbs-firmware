@@ -319,6 +319,15 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.manage(owner, "01|get name") == "01|> Hill board");
   CHECK(w.manage(owner, "01|bbs get name") == "01|> Hill board");
   CHECK(w.manage(guest, "password mine") == "");
+  // The app's page for the owner's address, which has 119 bytes and | between lines
+  CHECK(w.manage(owner, "02|get owner.info") == "02|> ");
+  CHECK(w.manage(owner, "set owner.info " + string(120, 'x')) == "Error, at most 119 letters");
+  CHECK(w.manage(owner, "set owner.info " + string(119, 'x')) == "OK" && w.manage(owner, "03|get owner.info") == "03|> " + string(119, 'x'));
+  CHECK(w.manage(owner, "set owner.info") == "OK" && !files.exists("/bbs_owner"));
+  CHECK(w.manage(owner, "set owner.info Olive|olive@example.org") == "OK");
+  // What a board doesn't have gets MeshCore's own words, not a list of commands
+  CHECK(w.manage(owner, "04|get radio") == "04|??: radio" && w.manage(owner, "set lat 53.1") == "unknown config: lat 53.1");
+  CHECK(has(w.manage(owner, "clock"), "Unknown command"));
   CHECK(has(w.ask(guest, ".AD"), "Just write"));
   uint32_t tag;
   owner.sendRequest(*owner.room(), 1, tag, owner.wait);
@@ -350,6 +359,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(has(w.ask(guest, "R"), "Anybody on the hill"));
   CHECK(w.logIn(owner, "other") == 3);
   CHECK(w.manage(owner, "get welcome") == "> Witaj!");
+  CHECK(w.manage(owner, "get owner.info") == "> Olive|olive@example.org");
   CHECK(has(w.ask(owner, "H"), ".AD"));
   CHECK(board->order("off") == "OK, off");
   files.powerCut();
