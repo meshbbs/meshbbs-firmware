@@ -42,6 +42,8 @@ uint32_t bbs_account(uint32_t i, uint8_t* key);
 uint32_t bbs_account_of(uint8_t* key, uint32_t len);
 /// When they last wrote something, by their own clock, or 0.
 uint32_t bbs_last_sent(const uint8_t* key);
+/// None of these dates is later than now after this.
+void bbs_forgive(uint32_t now);
 }
 
 #ifndef BBS_PEOPLE
@@ -695,13 +697,25 @@ public:
   /** \returns  true if everybody can log in. Reading and writing still takes an admin's approval. */
   bool isOpen() const { return !prefs.guest_password[0]; }
 
-  /** \brief  For the owner at the radio itself, if an admin's clock was far ahead and now nobody's commands count. */
-  void forgive() {
-    const uint32_t LONG_AGO = 1790000000;   // a clock before September 2026 was never set
+  /**
+   * \brief  Somebody wrote with a clock that was far ahead, and now that it is right
+   *   everything from them looks old. After this it counts again.
+   * \returns  false if this radio's own clock was never set, so it can't tell
+  */
+  bool forgive() {
+    const uint32_t LONG_AGO = 1790000000;   // September 2026
     uint32_t now = getRTCClock()->getCurrentTime();
-    if (now < LONG_AGO || prefs.managed <= now) return;
-    prefs.managed = now - 1;   // a command of this very second is a new one
-    for (int i = 0; i < _count; i++) _people[i].managed = prefs.managed;
+    if (now < LONG_AGO) return false;
+    now--;   // what they send in this very second is new
+    auto limit = [now](uint32_t& date) { if (date > now) date = now; };
+    limit(prefs.managed);
+    for (int i = 0; i < _count; i++) {
+      limit(_people[i].managed);
+      limit(_people[i].last_message);
+      limit(_people[i].last_request);
+    }
+    bbs_forgive(now);
+    return true;
   }
 
   /**

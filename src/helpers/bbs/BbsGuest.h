@@ -234,13 +234,14 @@ public:
       if (!open()) turn(_works = false);
       snprintf(reply, most, isOn() ? "OK, took %u ms" : "Error, the flash chip doesn't work", (unsigned)(millis() - from));
 #endif
+    } else if (strcmp(c, "clock") == 0 && isOn()) {
+      bool ok = forgive();
+      if (ok) savePrefs();
+      snprintf(reply, most, ok ? "OK, whoever had a wrong clock can write again" : "Error, set this radio's clock first");
     } else if (strcmp(c, "heard") == 0) {
       _heard.print(reply, most, millis());
     } else {
-      if (manage(c, reply, most)) {
-        forgive();
-        savePrefs();
-      }
+      if (manage(c, reply, most)) savePrefs();
       // With its first password the board has an owner, and can start
       if (open_door && prefs.password[0] && !isOn()) command("on", reply, most);
     }

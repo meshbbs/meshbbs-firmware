@@ -775,14 +775,23 @@ static void aMailbox() {
   }
   CHECK(w.logIn(owner, "s3cret") == 3 && w.manage(owner, "get user.password") == "> ourhouse");
   CHECK(w.logIn(boss, "s3cret") == 3 && w.manage(boss, "set user.password ourhouse") == "OK");
-  // An admin's clock was years ahead. The owner has a way out at the radio itself
+  // Clocks that were years ahead. The owner has a way out at the radio itself
+  user.sendMessage(*user.room(), 4000000000, 0, "From the future", tries, user.wait);
   boss.sendCommandData(*boss.room(), 4000000000, 0, TXT_TYPE_CLI_DATA, "set user.password ourhouse", boss.wait);
   w.pass(8000);
   CHECK(board->prefs.managed == 4000000000);
   restart();
   w.pass(5000);
   CHECK(w.logIn(boss, "s3cret") == 3 && w.manage(boss, "get name") == "");
-  CHECK(board->order("set user.password ourhouse") == "OK" && w.manage(boss, "get name") != "");
+  int receipts = user.receipts;
+  user.sendMessage(*user.room(), user.rtc.getCurrentTimeUnique(), 0, "W", tries, user.wait);
+  w.pass(8000);
+  CHECK(user.receipts == receipts && w.logIn(user, "ourhouse") == -1);
+  CHECK(has(board->order("clock"), "OK") && board->prefs.managed < 1800000000);
+  CHECK(w.manage(boss, "get name") != "" && w.logIn(user, "ourhouse") == 2 && has(w.ask(user, "W"), "Uma in Casa"));
+  restart();
+  w.pass(5000);
+  CHECK(has(w.ask(user, "W"), "Uma in Casa") && w.logIn(boss, "s3cret") == 3 && w.manage(boss, "get name") != "");
   stranger = nullptr;
   w.pass(200000);
 
