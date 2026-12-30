@@ -107,7 +107,7 @@ struct Person : Parts, BaseChatMesh {
   std::vector<string> got, cli;
   const Person* friends[2] = {};   // whose names the app knows
   uint32_t written = 0;            // the date on the last post
-  int login = -1, receipts = 0;
+  int login = -1, receipts = 0, signs = 0;   // how often the board spoke for itself
   size_t had = 0;   // messages, when the login was answered
   string status;
   uint32_t ack = 0, wait = 0;
@@ -127,7 +127,11 @@ struct Person : Parts, BaseChatMesh {
   void onCommandDataRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char* t) override { cli.push_back(t); }
   void onCLICommandRecv(const ContactInfo&, mesh::Packet*, uint32_t, const char*, char*) override { }
   void onSignedMessageRecv(const ContactInfo& from, mesh::Packet*, uint32_t when, const uint8_t* who, const char* t) override {
-    if (memcmp(who, from.id.pub_key, 4) == 0) return got.push_back(t);   // the board itself
+    if (memcmp(who, from.id.pub_key, 4) == 0) {   // the board itself
+      bool own = strncmp(t, "» ", 3) == 0;
+      signs += own;
+      return got.push_back(own ? t + 3 : t);
+    }
     for (int i = 0; i < 2; i++) {
       if (!friends[i] || memcmp(who, friends[i]->self_id.pub_key, 4) != 0) continue;
       got.push_back(string(i ? "Guest: " : "Owner: ") + t);
@@ -318,8 +322,10 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(owner.written >= wrote && owner.written <= wrote + 60);
   CHECK(has(w.ask(owner, "N"), "Nothing new"));   // so the receipt arrived
   guest.got.clear();
+  int spoke = guest.signs, answered = owner.signs;
   CHECK(w.ask(owner, "M Gus See you there") == "Kept for Gus.");
   w.pass(5000);
+  CHECK(guest.signs == spoke && owner.signs == answered + 1);
   CHECK(guest.got.size() == 1 && guest.got[0] == "Owner: Private: See you there\nTo answer: M Olive ...");
   // Hours later it comes when they are back, with the date it was written
   w.pass(2 * 3600000);
