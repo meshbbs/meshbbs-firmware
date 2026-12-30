@@ -25,7 +25,7 @@ public:
   typedef bool (*ScopeFor)(mesh::Packet* asked, TransportKey& scope);
 
 private:
-  static const uint8_t VERSION = 3;
+  static const uint8_t VERSION = 4;
   static constexpr const char* FILE_NAME = "/bbs_prefs";
   static constexpr const char* WELCOME_NAME = "/bbs_welcome";
   static constexpr const char* OWNER_NAME = "/bbs_owner";
@@ -78,6 +78,7 @@ private:
     getRNG()->random((uint8_t*)&seed, sizeof(seed));
     if (!_store.open(seed)) return false;
     greet();
+    rememberAll();
     return true;
   }
 
@@ -89,11 +90,11 @@ private:
     // Versions 1 and 2 had the names and passwords only, or saved by other rules
     size_t least = offsetof(BbsPrefs, save_minutes);
     if (f.read(head, 2) == 2 && head[0] >= 1 && head[0] <= VERSION) {
-      size_t size = head[0] < 3 ? least : sizeof(p);
+      size_t size = head[0] < 3 ? least : head[0] < 4 ? offsetof(BbsPrefs, user_password) : sizeof(p);
       if (f.read((uint8_t*)&p, size) != (int)size) p = prefs;
       else _shared.setGuestOn(head[1] == 1);
       prefs = p;
-      prefs.name[sizeof(p.name) - 1] = prefs.password[sizeof(p.password) - 1] = prefs.guest_password[sizeof(p.guest_password) - 1] = 0;
+      prefs.name[sizeof(p.name) - 1] = prefs.password[sizeof(p.password) - 1] = prefs.guest_password[sizeof(p.guest_password) - 1] = prefs.user_password[sizeof(p.user_password) - 1] = 0;
     }
     f.close();
   }
@@ -223,6 +224,15 @@ public:
       else snprintf(reply, most, !on ? "OK, off" : prefs.password[0] ? "OK, on" : "OK, on. To manage it from the app: bbs password <new>");
     } else if (strcmp(c, "status") == 0) {
       snprintf(reply, most, "> %s: %s", prefs.name, isOn() ? "on" : "off");
+#ifndef BBS_FILES
+    } else if (strcmp(c, "tidy") == 0 && isOn()) {
+      // Happens by itself when the chip is nearly full. The radio hears nothing
+      // meanwhile, so this is to find out how long that is
+      uint32_t from = millis();
+      bbs_tidy();
+      if (!open()) turn(_works = false);
+      snprintf(reply, most, isOn() ? "OK, took %u ms" : "Error, the flash chip doesn't work", (unsigned)(millis() - from));
+#endif
     } else if (strcmp(c, "heard") == 0) {
       _heard.print(reply, most, millis());
     } else {

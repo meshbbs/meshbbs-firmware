@@ -56,6 +56,7 @@ struct Chip : mesh::Radio {
   string out;
   unsigned long until = 0, busy_until = 0;
   int sent = 0, mistakes = 0;
+  uint32_t aired = 0;
   bool sending = false, deaf = false;
   explicit Chip(Air& a);
   uint32_t getEstAirtimeFor(int len) override { return 30 + len * 3; }
@@ -73,6 +74,7 @@ struct Chip : mesh::Radio {
     sending = true;
     sent++;
     until = now_ms + getEstAirtimeFor(len);
+    aired += getEstAirtimeFor(len);
     for (Chip* c : near) c->busy_until = std::max(c->busy_until, until);
     return true;
   }
@@ -265,17 +267,21 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(has(w.ask(owner, "hello"), "REGISTER"));
   CHECK(has(w.ask(owner, "REGISTER Olive"), "sysop"));
   CHECK(w.logIn(guest, "wrong") == -1);
-  // Newcomers get the owner's own words, and always hear how to join
+  w.pass(180000);   // logins of people without an account are limited
+  // Newcomers get the owner's own words, and always hear how to join. But only
+  // once: the app logs in whenever it is opened
   CHECK(w.manage(owner, "get welcome") == ">" || w.manage(owner, "get welcome") == "> ");
   CHECK(w.manage(owner, "set welcome " + string(101, 'x')) == "Error, at most 100 letters");
   CHECK(w.manage(owner, "bbs set welcome Witaj na wzgórzu! 🌞") == "OK");
   CHECK(w.comeBack(guest, "") == "Witaj na wzgórzu! 🌞\nNew here? Write REGISTER and a name|");
+  CHECK(w.comeBack(guest, "") == "");
   CHECK(w.manage(owner, "set welcome " + string(100, 'x')) == "OK");
-  CHECK(w.comeBack(guest, "") == string(100, 'x') + "\nNew here? Write REGISTER and a name|");
+  CHECK(w.ask(guest, "hello") == string(100, 'x') + "\nNew here? Write REGISTER and a name");
   CHECK(w.manage(owner, "set welcome") == "OK" && !files.exists("/bbs_welcome"));
-  CHECK(w.comeBack(guest, "") == "New here? Write REGISTER and a name, like REGISTER anna|");
+  CHECK(w.ask(guest, "hello?") == "New here? Write REGISTER and a name, like REGISTER anna");
+  CHECK(w.comeBack(guest, "") == "");
   CHECK(w.manage(owner, "set welcome Witaj!") == "OK");
-  CHECK(has(w.ask(guest, "REGISTER Gus"), "aide must approve"));
+  CHECK(has(w.ask(guest, "REGISTER Gus"), "admin must approve"));
   CHECK(has(w.ask(guest, "N"), "Waiting"));
   CHECK(has(w.ask(owner, "P"), "Gus"));
   CHECK(has(w.ask(owner, "V Gus"), "Done"));
@@ -301,6 +307,17 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.comeBack(guest, "") == "Owner: Soup is on at six|");
   CHECK(guest.written >= wrote && guest.written <= wrote + 60);
   CHECK(w.comeBack(guest, "") == "");
+  // With the room open, which the app says now and then, it comes at once
+  guest.got.clear();
+  for (int i = 0; i < 6; i++) {
+    uint32_t tag;
+    guest.sendRequest(*guest.room(), 2, tag, guest.wait);
+    w.pass(20 * 60000);
+  }
+  CHECK(guest.got.empty());
+  CHECK(w.ask(owner, "Soup is gone") == "");
+  w.pass(5000);
+  CHECK(guest.got.size() == 1 && guest.got[0] == "Owner: Soup is gone");
 
   // Starting over, as after tidying up, forgets nothing
   w.pass(20000);
@@ -354,9 +371,10 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   board.reset();
   board.reset(new TheBoard(radio));
   CHECK(board->isOn() && board->self_id.matches(key) && string(board->prefs.name) == "Hill board");
-  CHECK(w.logIn(guest, "") == -1);
-  CHECK(w.logIn(guest, "friends") == 2);
+  // Whoever has an account can go on without logging in, or without the password
   CHECK(has(w.ask(guest, "R"), "Anybody on the hill"));
+  CHECK(w.logIn(guest, "") == 2 && w.logIn(guest, "wrong") == -1);
+  CHECK(w.logIn(guest, "friends") == 2);
   CHECK(w.logIn(owner, "other") == 3);
   CHECK(w.manage(owner, "get welcome") == "> Witaj!");
   CHECK(w.manage(owner, "get owner.info") == "> Olive|olive@example.org");
@@ -605,12 +623,152 @@ static void inARepeater() {
   CHECK(mast.mistakes == 0);
 }
 
+// Users get their messages without doing anything, whatever happens in between
+static void aMailbox() {
+  World w;
+  Chip mast(w.air), one(w.air), two(w.air), many(w.air);
+  SharedRadio radio(mast, false);
+  Repeater repeater(3, radio.host);
+  BoardPtr board(new TheBoard(radio));
+  Person owner(1, one), user(2, two);
+  Person* stranger = nullptr;
+  for (Person* p : {&owner, &user}) { p->friends[0] = &owner; p->friends[1] = &user; }
+  for (Chip* c : {&one, &two, &many}) inReach(mast, *c);
+  w.all = {[&] { repeater.loop(); }, [&] { if (board) board->loop(62.5, 8); }, [&] { owner.loop(); }, [&] { user.loop(); }, [&] { if (stranger) stranger->loop(); }};
+  auto restart = [&] {
+    files.powerCut();
+    board.reset();
+    board.reset(new TheBoard(radio));
+  };
+  owner.meet(*board);
+  user.meet(*board);
+  CHECK(board->order("password s3cret") == "OK, on");
+  CHECK(w.logIn(owner, "s3cret") == 3 && has(w.ask(owner, "REGISTER Olive"), "sysop"));
+  CHECK(has(w.ask(owner, ".P Casa"), "Only users see it"));
+  CHECK(w.manage(owner, "set user.password ourhouse") == "OK" && w.manage(owner, "get user.password") == "> ourhouse");
+  CHECK(w.manage(owner, "set guest.password friends") == "OK");
+  CHECK(has(w.manage(owner, "help"), "user.password") && has(w.manage(owner, "help"), "admin page."));
+  // The password for users is enough, nobody has to approve them
+  CHECK(w.logIn(user, "ourhouse") == 2);
+  CHECK(has(w.ask(user, "REGISTER Uma"), "Just write"));
+  CHECK(has(w.ask(user, "W"), "Uma in Casa"));
+
+  // Hours after anybody did something it still comes at once
+  w.pass(5 * 3600000);
+  user.got.clear();
+  CHECK(w.ask(owner, "Soup is on at six") == "");
+  w.pass(5000);
+  CHECK(user.got.size() == 1 && user.got[0] == "Owner: Soup is on at six");
+
+  // The radio is off for a while. Nobody does anything, and it comes
+  user.got.clear();
+  two.deaf = true;
+  CHECK(w.ask(owner, "Bring a spoon") == "");
+  w.pass(1800000);
+  two.deaf = false;
+  w.pass(3600000);
+  CHECK(user.got.size() == 1 && user.got[0] == "Owner: Bring a spoon");
+
+  // The power goes. Nobody logs in again, and both can write and receive
+  owner.got.clear();
+  user.got.clear();
+  CHECK(w.ask(user, "On my way") == "");
+  w.pass(1200000);
+  CHECK(w.ask(owner, "Hurry up") == "");
+  w.pass(5000);
+  CHECK(owner.got.size() == 1 && user.got.size() == 1);
+  restart();
+  w.pass(2000);
+  CHECK(w.ask(owner, "The light was out") == "");
+  w.pass(5000);
+  CHECK(user.got.size() == 2 && user.got[1] == "Owner: The light was out");
+  CHECK(w.ask(user, "Here too") == "");
+  w.pass(5000);
+  CHECK(owner.got.size() == 2 && owner.got[1] == "Guest: Here too");
+  // But nobody is an admin without the password
+  CHECK(w.manage(owner, "get name") == "" && w.logIn(owner, "s3cret") == 3 && w.manage(owner, "get name") != "");
+
+  // Somebody recorded a message, and sends it again after a restart
+  string raw;
+  uint32_t tries = 0;
+  user.sendMessage(*user.room(), user.rtc.getCurrentTimeUnique(), 0, "D 1", tries, user.wait);
+  while (raw.empty()) { w.pass(1); if (two.sending) raw = two.out; }
+  w.pass(8000);
+  w.pass(1200000);
+  CHECK(w.ask(owner, "Something newer") == "");
+  w.pass(5000);
+  restart();
+  w.pass(5000);
+  int answers = mast.sent;
+  size_t had = user.got.size();
+  mast.in.push_back(raw);
+  w.pass(20000);
+  CHECK(mast.sent == answers && user.got.size() == had);
+  CHECK(w.ask(user, "PING").find("pong") == 0);   // while the real one still gets through
+
+  // Trying passwords doesn't get anybody far, also if they are known here
+  for (int i = 0; i < 12; i++) CHECK(w.logIn(user, "guess") == -1);
+  CHECK(w.logIn(user, "ourhouse") == -1 && w.logIn(user, "") == 2);
+  w.pass(3600000);
+  CHECK(w.logIn(user, "ourhouse") == 2);
+
+  // A crowd that doesn't belong here
+  std::vector<std::unique_ptr<Person>> crowd;
+  int in = 0;
+  for (int i = 0; i < 40; i++) {
+    crowd.emplace_back(new Person(100 + i, many));
+    stranger = crowd.back().get();
+    stranger->meet(*board);
+    CHECK(i > 0 || w.logIn(*stranger, "") == -1);
+    in += w.logIn(*stranger, "friends") >= 0;
+  }
+  CHECK(in >= 3 && in <= 12);
+  // The old password is worth nothing once there is a new one
+  w.pass(200000);
+  CHECK(w.logIn(*stranger, "ourhouse") == 2);
+  CHECK(w.logIn(owner, "s3cret") == 3);
+  CHECK(w.manage(owner, "set user.password newhouse") == "OK");
+  CHECK(has(w.ask(*stranger, "REGISTER Eve"), "admin must approve"));
+  stranger = nullptr;
+  user.got.clear();
+  CHECK(w.ask(owner, "Who was that?") == "");
+  w.pass(5000);
+  CHECK(user.got.size() == 1 && user.got[0] == "Owner: Who was that?");
+  CHECK(has(w.ask(user, "W"), "Uma in Casa"));
+
+  // One of us asks for more than anybody needs, for two hours
+  w.pass(3600000);
+  uint32_t before = mast.aired;
+  for (int i = 0; i < 2 * 60 * 20; i++) {
+    uint32_t tag;
+    user.sendRequest(*user.room(), 1, tag, user.wait);
+    w.pass(3000);
+  }
+  uint32_t used = mast.aired - before;
+  CHECK(used > 60000 && used <= 36000 + 2 * 72000 + 1000);
+  w.pass(1800000);
+  CHECK(has(w.ask(user, "W"), "Uma in Casa"));
+
+  // Tidying up in between loses nothing, and nobody has to come back
+  user.got.clear();
+  two.deaf = true;
+  CHECK(w.ask(owner, "Last one") == "");
+  w.pass(60000);
+  CHECK(has(board->order("tidy"), "OK, took "));
+  two.deaf = false;
+  w.pass(60000);
+  CHECK(user.got.size() == 1 && user.got[0] == "Owner: Last one");
+  CHECK(has(w.ask(user, "R"), "Who was that?") && has(w.ask(owner, "U"), "Uma user, 0d"));
+  CHECK(mast.mistakes == 0);
+}
+
 int main(int argc, char** argv) {
   string what = argc > 1 ? argv[1] : "";
   if (what == "handheld") inAHandheld(false);
   else if (what == "far") inAHandheld(true);
   else if (what == "region") inAHandheld(true, true);
   else if (what == "repeater") inARepeater();
+  else if (what == "mailbox") aMailbox();
 #ifdef BBS_FILES
   else if (what == "menu") fromTheMenu();
 #endif

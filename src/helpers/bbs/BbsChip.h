@@ -7,6 +7,7 @@
 extern "C" {
 uint32_t bbs_open(uint32_t seed);
 uint32_t bbs_untidy();
+void bbs_tidy();
 uint32_t bbs_chip_size();
 uint32_t bbs_chip_read(uint32_t at, uint8_t *to, uint32_t len);
 uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len);

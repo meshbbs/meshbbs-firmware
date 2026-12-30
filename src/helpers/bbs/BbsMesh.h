@@ -10,6 +10,7 @@
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/ReplyEchoGuard.h>
 #include "SharedRadio.h"
+#include "../../../examples/simple_repeater/RateLimiter.h"
 #include <helpers/TransportKeyStore.h>
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/UTF8Helpers.h>
@@ -27,16 +28,25 @@ uint32_t bbs_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet);
 #endif
 /// How long the board can be left alone after that, in milliseconds.
 uint32_t bbs_wait();
-/// Somebody logged in. Has to come before what they write. If they are a member,
-/// the board then sends them what they missed.
-void bbs_login(const uint8_t* key, uint32_t owner);
+/// Somebody logged in: 1 as the owner, 2 as a user, 0 as a guest. Has to come
+/// before what they write. The board then sends members what they missed.
+void bbs_login(const uint8_t* key, uint32_t role);
+/// Their app still has the room open, so new posts keep coming.
+void bbs_stay(const uint8_t* key);
 /// The owner's own words for newcomers are in the input.
 void bbs_greet(uint32_t len);
+/// Who has an account: 1 for a guest, 2 for a user, 0 for nobody. Writes the key,
+/// of which bbs_account_of() needs the first 6 bytes at least.
+uint32_t bbs_accounts();
+uint32_t bbs_account(uint32_t i, uint8_t* key);
+uint32_t bbs_account_of(uint8_t* key, uint32_t len);
+uint32_t bbs_last_date();
 }
 
 #ifndef BBS_PEOPLE
   #define BBS_PEOPLE  24    // logged in at the same time
 #endif
+#define BBS_STRANGERS  4    // of these, for people without an account
 
 struct BbsPrefs {
   char name[32];
@@ -46,6 +56,7 @@ struct BbsPrefs {
   // the battery is below so many millivolts
   uint8_t save_minutes, low_save_minutes;
   uint16_t low_battery;
+  char user_password[16];   // empty: nobody becomes a user by logging in
 };
 
 class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
@@ -56,15 +67,25 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
 
   struct Person {
     mesh::Identity id;
-    uint8_t secret[PUB_KEY_SIZE];
+    uint8_t secret[PUB_KEY_SIZE];   // see secretOf()
+    bool has_secret;
+    bool user;      // knew the password for users
+    uint8_t asked;  // questions in this minute
+    uint8_t wrong;  // passwords in this hour
     uint8_t role, path_len, path[MAX_PATH_SIZE], hash_size;
     bool changed;   // the board doesn't know yet
+    bool there;     // still has the room open, which the board doesn't know yet
     bool scoped;    // reach them within this region only
     TransportKey scope;
-    uint32_t last_message, last_request, used;
+    uint32_t last_message, last_request, used, minute, hour;
   } _people[BBS_PEOPLE];
   uint8_t _count = 0, _matches[BBS_PEOPLE];
   uint32_t _uses = 0;
+
+  // Everybody can make as many keys as they like, and each login takes time and
+  // an answer. As often as MeshCore's repeater, and then the same for everybody
+  RateLimiter _strangers{4, 180}, _logins{20, 60};
+  mesh::MeshTables& _seen;
 
   ReplyEchoGuard _echo;
   uint64_t _ms = 0;
@@ -99,17 +120,32 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     return found;
   }
 
-  // Whoever was quiet the longest makes room, admins last
+  static uint32_t account(const mesh::Identity& id) {
+    uint8_t key[PUB_KEY_SIZE];
+    memcpy(key, id.pub_key, PUB_KEY_SIZE);
+    return bbs_account_of(key, PUB_KEY_SIZE);
+  }
+
+  // Whoever was quiet the longest makes room. But strangers only for strangers, so
+  // there are always a few places for them, and they never take one of the others.
   Person* add(const mesh::Identity& id) {
     Person* p = find(id.pub_key, PUB_KEY_SIZE);
     if (p) return p;
-    if (_count < BBS_PEOPLE) {
+    uint8_t kinds[BBS_PEOPLE];
+    int members = 0;
+    for (int i = 0; i < _count; i++) members += (kinds[i] = account(_people[i].id)) > 0;
+    bool full = account(id) > 0 && members >= BBS_PEOPLE - BBS_STRANGERS;
+    if (!full && _count < BBS_PEOPLE) {
       p = &_people[_count++];
     } else {
-      p = &_people[0];
-      for (Person& o : _people) {
-        bool admin = o.role == ADMIN, was = p->role == ADMIN;
-        if (admin != was ? was : o.used < p->used) p = &o;
+      // Those of the right kind first, then guests before users, and admins last
+      uint32_t best = 0xFFFFFFFF;
+      for (int i = 0; i < _count; i++) {
+        Person& o = _people[i];
+        uint32_t rank = (o.role == ADMIN ? 3 : kinds[i]) + (full && kinds[i] == 0 ? 4 : 0);
+        if (p && (rank > best || (rank == best && o.used >= p->used))) continue;
+        p = &o;
+        best = rank;
       }
     }
     memset((void*)p, 0, sizeof(*p));
@@ -118,6 +154,23 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     p->hash_size = 1;
     p->scoped = scopeFor(nullptr, p->scope);   // until a question says otherwise
     return p;
+  }
+
+  // Takes the processor a while, so only for those who really have something to say
+  const uint8_t* secretOf(Person& p) {
+    if (!p.has_secret) self_id.calcSharedSecret(p.secret, p.id);
+    p.has_secret = true;
+    return p.secret;
+  }
+
+  // Ten questions a minute are enough for any app
+  bool tooMany(Person& p) {
+    uint32_t minute = _ms / 60000;
+    if (p.minute != minute) p.asked = 0;
+    p.minute = minute;
+    if (p.asked >= 10) return true;
+    p.asked++;
+    return false;
   }
 
   void flood(mesh::Packet* pkt, uint32_t delay, uint8_t hash_size, const TransportKey* scope) {
@@ -146,10 +199,10 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // The answer to something that came by flood also says which way it took
   void answer(Person& to, mesh::Packet* asked, const uint8_t* data, size_t len) {
     if (asked->isRouteFlood()) {
-      mesh::Packet* p = createPathReturn(to.id, to.secret, asked->path, asked->path_len, PAYLOAD_TYPE_RESPONSE, data, len);
+      mesh::Packet* p = createPathReturn(to.id, secretOf(to), asked->path, asked->path_len, PAYLOAD_TYPE_RESPONSE, data, len);
       if (p) floodTo(to, p, REPLY_DELAY);
     } else {
-      deliver(to, createDatagram(PAYLOAD_TYPE_RESPONSE, to.id, to.secret, data, len), REPLY_DELAY);
+      deliver(to, createDatagram(PAYLOAD_TYPE_RESPONSE, to.id, secretOf(to), data, len), REPLY_DELAY);
     }
   }
 
@@ -203,7 +256,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
           f[0] = 3;
           memcpy(f + 1, _people[i].id.pub_key, PUB_KEY_SIZE);
           f[33] = ADV_TYPE_CHAT;
-          f[34] = _people[i].role == ADMIN;
+          f[34] = (_people[i].role == ADMIN ? 1 : 0) | (_people[i].user ? 2 : 0);
           tell(f, sizeof(f));
         }
         f[0] = 4;
@@ -238,13 +291,17 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     bool post = _command[1] == TXT_TYPE_SIGNED_PLAIN;
     uint8_t start = post ? 17 : 13;
     Person* to = n > start ? find(_command + 7, 6) : nullptr;
+    // Somebody with an account for whom there was no more space here
+    uint8_t key[PUB_KEY_SIZE];
+    memcpy(key, _command + 7, 6);
+    if (!to && n > start && bbs_account_of(key, 6)) to = remember(key);
     size_t text = n > start ? n - start : 0;
     uint8_t d[9 + FRAME];
     memcpy(d, _command + 3, 4);
     d[4] = TXT_TYPE_SIGNED_PLAIN << 2 | (_command[2] & 3);
     memcpy(d + 5, post ? _command + 13 : self_id.pub_key, 4);
     memcpy(d + 9, _command + start, text);
-    mesh::Packet* pkt = to ? createDatagram(PAYLOAD_TYPE_TXT_MSG, to->id, to->secret, d, 9 + text) : nullptr;
+    mesh::Packet* pkt = to ? createDatagram(PAYLOAD_TYPE_TXT_MSG, to->id, secretOf(*to), d, 9 + text) : nullptr;
     if (!pkt) {
       uint8_t failed[2] = {1, 2};
       tell(failed, 2);
@@ -291,7 +348,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       case PAYLOAD_TYPE_TXT_MSG: {
         Person* owner = find(_host->pub_key, PUB_KEY_SIZE);
         if (!owner || pkt.payload_len <= skip || !to.isHashMatch(p)) return false;
-        memcpy(secret, owner->secret, PUB_KEY_SIZE);
+        memcpy(secret, secretOf(*owner), PUB_KEY_SIZE);
         break;
       }
       default: return false;
@@ -330,6 +387,14 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
         mine = pkt->payload_len > 0 && self_id.isHashMatch(pkt->payload);
         break;
     }
+    // Before anything is calculated. The same login often comes several times,
+    // over different ways, and only counts once
+    if (mine && pkt->getPayloadType() == PAYLOAD_TYPE_ANON_REQ && pkt->payload_len > 1 + PUB_KEY_SIZE && !_seen.wasSeen(pkt)) {
+      mesh::Identity from(pkt->payload + 1);
+      bool host = _host && from.matches(*_host);
+      uint32_t now = _ms / 1000 + 1000;
+      if (!host && ((account(from) == 0 && !_strangers.allow(now)) || !_logins.allow(now))) return ACTION_RELEASE;
+    }
     return mine ? mesh::Mesh::onRecvPacket(pkt) : ACTION_RELEASE;
   }
   // Waiting for a better copy only matters to those who pass it on
@@ -342,7 +407,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     }
     return n;
   }
-  void getPeerSharedSecret(uint8_t* to, int i) override { memcpy(to, _people[_matches[i]].secret, PUB_KEY_SIZE); }
+  void getPeerSharedSecret(uint8_t* to, int i) override { memcpy(to, secretOf(_people[_matches[i]]), PUB_KEY_SIZE); }
 
   void onAnonDataRecv(mesh::Packet* pkt, const uint8_t* secret, const mesh::Identity& sender, uint8_t* data, size_t len) override {
     if (pkt->getPayloadType() != PAYLOAD_TYPE_ANON_REQ || len < 9) return;
@@ -351,16 +416,32 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     memcpy(&when, data, 4);
     const char* password = (const char*)data + 8;
     Person* p = find(sender.pub_key, PUB_KEY_SIZE);
+    // Somebody we know has time to try many. After a few they have to wait
+    uint32_t hour = _ms / 3600000;
+    if (p && p->hour != hour) p->wrong = 0;
+    if (p) p->hour = hour;
+    if (p && password[0] && p->wrong >= 10) return;
     uint8_t role;
+    bool user = false;
     if (prefs.password[0] && strcmp(password, prefs.password) == 0) role = ADMIN;
-    else if (!password[0] && p) role = p->role;
+    else if (prefs.user_password[0] && strcmp(password, prefs.user_password) == 0) {
+      role = MEMBER;
+      user = true;
+    } else if (!password[0] && p) role = p->role;
     else if (strcmp(password, prefs.guest_password) == 0) role = MEMBER;
-    else return;   // as MeshCore does: no answer
+    else {
+      if (p) p->wrong++;
+      return;   // as MeshCore does: no answer
+    }
     if (p && when <= p->last_request) return;   // an old one, played again
     p = add(sender);
     memcpy(p->secret, secret, PUB_KEY_SIZE);
+    p->has_secret = true;
     p->role = role;
+    p->user |= user;
     p->last_request = when;
+    // Whoever knows the password may also have a clock that is behind
+    if (p->last_message > when) p->last_message = when;
     p->used = ++_uses;
     cameFrom(*p, pkt);
     if (pkt->isRouteFlood()) p->path_len = NO_PATH;
@@ -388,13 +469,16 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     } else if (type == PAYLOAD_TYPE_REQ && len >= 5 && when > p.last_request) {
       p.last_request = when;
       p.used = ++_uses;
+      if (tooMany(p)) return;
       if (data[4] == GET_STATUS) {
         uint8_t r[4 + sizeof(Stats)];
         memcpy(r, &when, 4);
         Stats s = stats();
         memcpy(r + 4, &s, sizeof(s));
         answer(p, pkt, r, sizeof(r));
-      } else if (data[4] == KEEP_ALIVE && pkt->isRouteDirect() && p.path_len != NO_PATH) {
+      } else if (data[4] == KEEP_ALIVE) {
+        p.there = true;
+        if (!pkt->isRouteDirect() || p.path_len == NO_PATH) return;
         if (len < 9) memset(data + 5, 0, 4);
         uint32_t ack;
         mesh::Utils::sha256((uint8_t*)&ack, 4, data, 9, p.id.pub_key, PUB_KEY_SIZE);
@@ -442,7 +526,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       r[4] = TXT_TYPE_CLI_DATA << 2;
       size_t all = 5 + strlen((char*)r + 5);
       _echo.note(r, all);
-      deliver(p, createDatagram(PAYLOAD_TYPE_TXT_MSG, p.id, p.secret, r, all), REPLY_DELAY);
+      deliver(p, createDatagram(PAYLOAD_TYPE_TXT_MSG, p.id, secretOf(p), r, all), REPLY_DELAY);
     }
   }
 
@@ -542,6 +626,32 @@ protected:
   virtual void savePrefs() = 0;
   virtual void saveWelcome() = 0;
   virtual void saveOwnerInfo() = 0;
+  // Everything together, also receipts and answers to logins, gets 2% of the
+  // time. MeshCore's own node has a budget of its own.
+  float getAirtimeBudgetFactor() const override { return 49; }
+  unsigned long getDutyCycleWindowMs() const override { return 1800000; }
+
+  // Messages from before the restart must not pass for new ones. Clocks differ by
+  // a few minutes, and after a login the one of that person counts.
+  Person* remember(const uint8_t* key) {
+    Person* p = add(mesh::Identity(key));
+    uint32_t last = bbs_last_date();
+    if (p->last_message == 0 && last > 600) p->last_message = last - 600;
+    if (p->role == 0) p->role = MEMBER;
+    return p;
+  }
+
+  /** \brief  The board knows its members, so nobody has to log in again after a restart. Users first. */
+  void rememberAll() {
+    uint8_t key[PUB_KEY_SIZE];
+    for (uint32_t kind = 2; kind > 0; kind--) {
+      for (uint32_t i = 0; i < bbs_accounts(); i++) {
+        if (_count >= BBS_PEOPLE - BBS_STRANGERS) return;
+        if (bbs_account(i, key) == kind) remember(key);
+      }
+    }
+  }
+
   /** \brief  Has to be said again whenever the board starts. */
   void greet() {
     size_t n = strlen(welcome);
@@ -557,7 +667,7 @@ public:
   char owner_info[120] = {};   // as the app sends it, with | between lines
 
   BbsMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::PacketManager& mgr, mesh::MeshTables& tables)
-    : mesh::Mesh(radio, ms, rng, rtc, mgr, tables), _board(board) { }
+    : mesh::Mesh(radio, ms, rng, rtc, mgr, tables), _seen(tables), _board(board) { }
 
   /** \brief  Announces the board to everybody in reach. Only when somebody asks for it. */
   void advertise() {
@@ -592,6 +702,12 @@ public:
       changed = set(prefs.guest_password, sizeof(prefs.guest_password), c[18] ? c + 19 : "", reply, most);
     } else if (strcmp(c, "get guest.password") == 0) {
       snprintf(reply, most, "> %s", prefs.guest_password);
+    } else if (strncmp(c, "set user.password", 17) == 0 && (c[17] == ' ' || !c[17])) {
+      changed = set(prefs.user_password, sizeof(prefs.user_password), c[17] ? c + 18 : "", reply, most);
+      // Accounts stay. But who hasn't made one yet needs the new password for it
+      for (int i = 0; changed && i < _count; i++) _people[i].user = false;
+    } else if (strcmp(c, "get user.password") == 0) {
+      snprintf(reply, most, "> %s", prefs.user_password);
     } else if (strncmp(c, "set name ", 9) == 0 && c[9]) {
       changed = set(prefs.name, sizeof(prefs.name), c + 9, reply, most);
     } else if (strcmp(c, "get name") == 0) {
@@ -629,7 +745,7 @@ public:
     } else if (strcmp(c, "ver") == 0) {
       snprintf(reply, most, "MeshBBS");
     } else if (strcmp(c, "help") == 0) {
-      snprintf(reply, most, "Board: password, advert, get/set name, welcome, owner.info, guest.password, save, set save.low, save.volts. The radio has its own admin page.");
+      snprintf(reply, most, "Board: password, advert, get/set name, welcome, owner.info, user.password, guest.password, save, set save.low, save.volts. The radio has its own admin page.");
     // The app's pages ask for more than a board has, and show whatever comes back.
     // So this is what MeshCore says to something it doesn't know
     } else if (strncmp(c, "get ", 4) == 0) {
@@ -648,9 +764,11 @@ public:
   void loop() {
     mesh::Mesh::loop();
     for (int i = 0; i < _count; i++) {
-      if (!_people[i].changed) continue;
-      _people[i].changed = false;
-      bbs_login(_people[i].id.pub_key, _people[i].role == ADMIN);
+      Person& p = _people[i];
+      if (!p.changed && !p.there) continue;
+      if (p.changed) bbs_login(p.id.pub_key, p.role == ADMIN ? 1 : p.user ? 2 : 0);
+      else bbs_stay(p.id.pub_key);
+      p.changed = p.there = false;
       _rest = 0;   // it may have something for them
     }
     uint32_t ms = _ms_now();
