@@ -1027,7 +1027,8 @@ static void aMailbox() {
   for (int i = 0; i < 12; i++) CHECK(std::count(posts.begin(), posts.end(), "From the app " + std::to_string(i)) == 1);
   CHECK(phone.lost > 4 && phone.asked < 60);
   // #Public: nothing is written down until an admin wants it, and nobody gets it unasked
-  auto say = [&](const string& text) {
+  // With a region, or without one over so many repeaters
+  auto say = [&](const string& text, const char* region = nullptr, int hops = 0) {
     static const uint8_t KEY[16] = {0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72};
     mesh::GroupChannel c = {};
     memcpy(c.secret, KEY, 16);
@@ -1038,7 +1039,16 @@ static void aMailbox() {
     d += text;
     mesh::Packet* pkt = user.createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, c, (const uint8_t*)d.data(), d.size());
     CHECK(pkt != nullptr);
-    if (pkt) user.sendFlood(pkt);
+    if (pkt && region) {
+      TransportKey key;
+      keys.getAutoKeyFor(200 + region[0], (string("#") + region).c_str(), key);   // each needs its own number
+      uint16_t codes[2] = {key.calcTransportCode(pkt), 0};
+      user.sendFlood(pkt, codes);
+    } else if (pkt) {
+      user.sendFlood(pkt);
+    }
+    // As if other radios had passed it on
+    if (pkt) for (int i = 0; i < hops; i++) pkt->path[pkt->path_len++] = 0x70 + i;
     w.pass(5000);
   };
   CHECK(w.logIn(owner, "s3cret") == 3);
@@ -1057,15 +1067,30 @@ static void aMailbox() {
   CHECK(log == 3);
   std::vector<string> said = phone.all(log);
   CHECK(said.size() == 1 + 1 && said[1] == "Zoe: hello out there");
+  // Only what belongs here. Without a region nobody can tell, but it isn't from far away
+  regions.putRegion("nearby", 0)->flags = 0;
+  regions.putRegion("closed", 0)->flags = REGION_DENY_FLOOD;
+  size_t before_regions = said.size();
+  say("Zoe: from this region", "nearby");
+  say("Zoe: also from this region", "nearby", 9);
+  say("Zoe: from another region", "elsewhere");
+  say("Zoe: from a region that we don't pass on", "closed");
+  say("Zoe: three repeaters away", nullptr, 3);
+  say("Zoe: four repeaters away", nullptr, 4);
+  said = phone.all(log);
+  CHECK(said.size() == before_regions + 3 && std::count(said.begin(), said.end(), "Zoe: three repeaters away") == 1);
+  CHECK(std::count(said.begin(), said.end(), "Zoe: from this region") == 1 && std::count(said.begin(), said.end(), "Zoe: also from this region") == 1);
+  regions.removeRegion(*regions.findByName("nearby"));
+  regions.removeRegion(*regions.findByName("closed"));
   restart();
   say("Zoe: after a restart");
   w.pass(7200000);
-  CHECK(phone.all(log).size() == 3);
+  CHECK(phone.all(log).size() == 6);
   for (Person* p : {&owner, &user}) for (const string& t : p->got) CHECK(!has(t, "Zoe"));
   CHECK(w.logIn(owner, "s3cret") == 3);
   CHECK(w.manage(owner, "set public.log off") == "OK");
   say("Zoe: nobody writes this down");
-  CHECK(phone.all(log).size() == 3);
+  CHECK(phone.all(log).size() == 6);
   // A second radio for the same person, though nobody lets it in: the code is enough
   Person second(7, many);
   stranger = &second;

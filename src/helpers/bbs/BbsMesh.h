@@ -445,7 +445,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
         break;
       case PAYLOAD_TYPE_GRP_TXT: {
         mesh::GroupChannel c;
-        mine = pkt->payload_len > 0 && searchChannelsByHash(pkt->payload, &c, 1) == 1;
+        mine = pkt->payload_len > 0 && searchChannelsByHash(pkt->payload, &c, 1) == 1 && isFromHere(pkt);
         break;
       }
     }
@@ -630,6 +630,18 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
 
   void onAckRecv(mesh::Packet* pkt, uint32_t ack) override {
     if (received((uint8_t*)&ack)) pkt->markDoNotRetransmit();
+  }
+
+  // #Public is the same channel everywhere, but the log is for the people around here. So
+  // only what is sent to one of our regions, and if it doesn't say any, what came over a
+  // few repeaters at most
+  static const uint8_t NEAR = 3;
+  bool isFromHere(mesh::Packet* pkt) {
+    if (pkt->getRouteType() == ROUTE_TYPE_TRANSPORT_FLOOD) {
+      TransportKey ours;
+      return scopeFor(pkt, ours) && ours.calcTransportCode(pkt) == pkt->transport_codes[0];
+    }
+    return !pkt->isRouteFlood() || pkt->getPathHashCount() <= NEAR;
   }
 
   // Only for a log of #Public, which is off unless an admin switches it on. Its key is in
