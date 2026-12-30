@@ -711,9 +711,21 @@ struct Phone {
         at++;               // by whom
         var(a, at);         // when
         uint8_t n = a[at++];
-        CHECK(n > 0 && n < 255);
-        texts.push_back(a.substr(at, n));
+        CHECK(n > 0);
+        bool cut = n == 255;
+        if (cut) n = a[at++];
+        string text = a.substr(at, n);
         at += n;
+        if (cut) {
+          string more = {3};
+          uint32_t v = id;
+          do more += (char)((v & 0x7F) | (v > 0x7F ? 0x80 : 0)); while (v >>= 7);
+          string b = ask(more + (char)n);
+          CHECK(b[0] == 3);
+          text += b.substr(2, (uint8_t)b[1] - n);
+          CHECK(text.size() == (uint8_t)b[1]);
+        }
+        texts.push_back(text);
       }
       if (!a[1]) return texts;
       to = id - 1;
@@ -1007,7 +1019,47 @@ static void aMailbox() {
   posts = phone.all(2);
   for (int i = 0; i < 12; i++) CHECK(std::count(posts.begin(), posts.end(), "From the app " + std::to_string(i)) == 1);
   CHECK(phone.lost > 4 && phone.asked < 60);
-  // The owner hears them by themselves
+  // #Public: nothing is written down until an admin wants it, and nobody gets it unasked
+  auto say = [&](const string& text) {
+    static const uint8_t KEY[16] = {0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72};
+    mesh::GroupChannel c = {};
+    memcpy(c.secret, KEY, 16);
+    mesh::Utils::sha256(c.hash, sizeof(c.hash), KEY, 16);
+    uint32_t when = user.rtc.getCurrentTimeUnique();
+    string d((const char*)&when, 4);
+    d += '\0';
+    d += text;
+    mesh::Packet* pkt = user.createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, c, (const uint8_t*)d.data(), d.size());
+    CHECK(pkt != nullptr);
+    if (pkt) user.sendFlood(pkt);
+    w.pass(5000);
+  };
+  CHECK(w.logIn(owner, "s3cret") == 3);
+  CHECK(w.manage(owner, "get public.log") == "> off");
+  say("Zoe: before");
+  CHECK(!has(phone.ask({1, 0}), "#Public"));
+  CHECK(w.manage(owner, "set public.log on") == "OK" && w.manage(owner, "get public.log") == "> on");
+  string longest = "Zoe: " + string(155, 'w');
+  say("Zoe: hello out there");
+  say(longest);
+  string rooms = phone.ask({1, 0});
+  size_t name = rooms.find("#Public");
+  CHECK(name != string::npos);
+  uint8_t log = 0;
+  while (log < 16 && phone.ask({7, (char)log, 0, 0, 1, 0})[0] != 7) log++;
+  CHECK(log == 3);
+  std::vector<string> said = phone.all(log);
+  CHECK(said.size() == 1 + 1 && said[1] == "Zoe: hello out there");
+  restart();
+  say("Zoe: after a restart");
+  w.pass(7200000);
+  CHECK(phone.all(log).size() == 3);
+  for (Person* p : {&owner, &user}) for (const string& t : p->got) CHECK(!has(t, "Zoe"));
+  CHECK(w.logIn(owner, "s3cret") == 3);
+  CHECK(w.manage(owner, "set public.log off") == "OK");
+  say("Zoe: nobody writes this down");
+  CHECK(phone.all(log).size() == 3);
+  // The owner hears posts by themselves
   w.pass(600000);
   CHECK(std::count(owner.got.begin(), owner.got.end(), "Guest: From the app 11") == 1);
   CHECK(mast.mistakes == 0);

@@ -45,6 +45,11 @@ uint32_t bbs_account_of(uint8_t* key, uint32_t len);
 /// An app asks for messages, see meshbbs-nano's docs/SYNC.md. The question is in
 /// bbs_input(), the answer in bbs_output(). Returns its length, or 0 for none.
 uint32_t bbs_ask(const uint8_t* key, uint32_t len, uint32_t sent, uint32_t most, uint64_t ms, uint32_t unix_time);
+/// The log of the channel that everybody has: whether there is one, start or stop it, and
+/// what was heard there, with its date first, in bbs_input().
+uint32_t bbs_logs();
+uint32_t bbs_set_log(uint32_t on);
+uint32_t bbs_heard(uint32_t len, uint64_t ms, uint32_t unix_time);
 uint32_t bbs_last_sent(const uint8_t* key);
 /// None of these dates is later than now after this.
 void bbs_forgive(uint32_t now);
@@ -73,6 +78,8 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // An app asks the board: see meshbbs-nano's docs/SYNC.md. More than that doesn't fit in
   // the frame from the other radio to its phone
   static const uint8_t ASK_BOARD = 0x42, ANSWER = 156, ANSWER_BY_FLOOD = 96;
+  // In _news, not from the radio: something was said on #Public
+  static const uint8_t ON_PUBLIC = 0xFE;
   static const uint8_t MEMBER = 2, ADMIN = 3;                          // see ClientACL.h
   static const uint32_t REPLY_DELAY = 300, ACK_DELAY = 200;
 
@@ -406,6 +413,11 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       case PAYLOAD_TYPE_ANON_REQ:
         mine = pkt->payload_len > 0 && self_id.isHashMatch(pkt->payload);
         break;
+      case PAYLOAD_TYPE_GRP_TXT: {
+        mesh::GroupChannel c;
+        mine = pkt->payload_len > 0 && searchChannelsByHash(pkt->payload, &c, 1) == 1;
+        break;
+      }
     }
     // Before anything is calculated. The same login often comes several times,
     // over different ways, and only counts once
@@ -590,6 +602,27 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
 
   void onAckRecv(mesh::Packet* pkt, uint32_t ack) override {
     if (received((uint8_t*)&ack)) pkt->markDoNotRetransmit();
+  }
+
+  // Only for a log of #Public, which is off unless an admin switches it on. Its key is in
+  // every app, so this is nothing that others couldn't read
+  int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int most) override {
+    static const uint8_t KEY[16] = {0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72};
+    if (most < 1 || !bbs_logs()) return 0;
+    mesh::GroupChannel& c = channels[0];
+    memset(c.secret, 0, sizeof(c.secret));
+    memcpy(c.secret, KEY, sizeof(KEY));
+    mesh::Utils::sha256(c.hash, sizeof(c.hash), KEY, sizeof(KEY));
+    return memcmp(hash, c.hash, sizeof(c.hash)) == 0;
+  }
+  void onGroupDataRecv(mesh::Packet*, uint8_t type, const mesh::GroupChannel&, uint8_t* data, size_t len) override {
+    // The date, what kind of text, and "name: text"
+    if (type != PAYLOAD_TYPE_GRP_TXT || len < 6 || (data[4] >> 2) != 0) return;
+    size_t n = len - 5 < FRAME - 5 ? len - 5 : FRAME - 5;
+    Frame f = {(uint8_t)(5 + n), {ON_PUBLIC}};
+    memcpy(f.data + 1, data, 4);
+    memcpy(f.data + 5, data + 5, n);
+    push(_news, _news_first, _news_count, f);
   }
 
   // For the statistics: only what goes through the network, never what it says
@@ -800,6 +833,11 @@ public:
       }
     } else if (strcmp(c, "get owner.info") == 0) {
       snprintf(reply, most, "> %s", owner_info);
+    } else if (strcmp(c, "set public.log on") == 0 || strcmp(c, "set public.log off") == 0) {
+      changed = bbs_set_log(c[16] == 'n');
+      snprintf(reply, most, changed ? "OK" : "Error, no space for another room");
+    } else if (strcmp(c, "get public.log") == 0) {
+      snprintf(reply, most, "> %s", bbs_logs() ? "on" : "off");
     } else if ((strncmp(c, "set save", 8) == 0 || strcmp(c, "get save") == 0) && !savesTogether()) {
       snprintf(reply, most, "This board saves everything at once");
     } else if (strncmp(c, "set save ", 9) == 0 || strncmp(c, "set save.low ", 13) == 0) {
@@ -823,7 +861,7 @@ public:
     } else if (strcmp(c, "ver") == 0) {
       snprintf(reply, most, "MeshBBS");
     } else if (strcmp(c, "help") == 0) {
-      snprintf(reply, most, "Board: password, advert, get/set name, welcome, owner.info, user.password, guest.password, save, set save.low, save.volts. The radio has its own admin page.");
+      snprintf(reply, most, "Board: password, advert, get/set name, welcome, owner.info, user.password, guest.password, public.log, save, set save.low, save.volts. Radio: own admin page.");
     // The app's pages ask for more than a board has, and show whatever comes back.
     // So this is what MeshCore says to something it doesn't know
     } else if (strncmp(c, "get ", 4) == 0) {
@@ -864,7 +902,12 @@ public:
       Frame& f = _news[_news_first];
       _news_first = (_news_first + 1) % FRAMES;
       _news_count--;
-      tell(f.data, f.len);
+      if (f.data[0] == ON_PUBLIC) {
+        memcpy(bbs_input(), f.data + 1, f.len - 1);
+        bbs_heard(f.len - 1, _ms, getRTCClock()->getCurrentTime());
+      } else {
+        tell(f.data, f.len);
+      }
     } else if (ms - _ticked >= _rest) {
       _ticked = ms;
       obey(bbs_tick(_ms, getRTCClock()->getCurrentTime(), 1));
