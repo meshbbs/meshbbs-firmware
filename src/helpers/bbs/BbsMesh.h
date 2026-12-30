@@ -31,6 +31,7 @@ uint32_t bbs_wait();
 /// Somebody logged in: 1 as the owner, 2 as a user, 0 as a guest. Has to come
 /// before what they write. The board then sends members what they missed.
 void bbs_login(const uint8_t* key, uint32_t role);
+void bbs_wrong(const uint8_t* key, uint32_t late);
 /// Their app still has the room open, so new posts keep coming.
 void bbs_stay(const uint8_t* key);
 /// The owner's own words for newcomers are in the input.
@@ -80,6 +81,8 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     bool changed;   // the board doesn't know yet
     bool there;     // still has the room open, which the board doesn't know yet
     bool scoped;    // reach them within this region only
+    uint8_t hint;   // 1: tell them that the password was wrong, 2: that there were too many
+    uint32_t hinted;   // for which word they were told that
     TransportKey scope;
     uint32_t last_message, last_request, managed, used, minute, hour;
   } _people[BBS_PEOPLE];
@@ -457,6 +460,13 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     p->role = role;
     p->user |= user;
     p->wrong += missed;
+    // Who got in with a wrong word should know, but only once for each: apps log in
+    // with the same one again and again
+    uint32_t word = 0;
+    p->hint = (missed || (password[0] && !guess)) && role != ADMIN ? (guess ? 1 : 2) : 0;
+    if (p->hint) mesh::Utils::sha256((uint8_t*)&word, 4, &p->hint, 1, (const uint8_t*)password, strlen(password));
+    if (p->hint && word == p->hinted) p->hint = 0;
+    p->hinted = word;
     p->last_request = when;
     p->used = ++_uses;
     cameFrom(*p, pkt);
@@ -817,6 +827,8 @@ public:
       if (!p.changed && !p.there) continue;
       if (p.changed) bbs_login(p.id.pub_key, p.role == ADMIN ? 1 : p.user ? 2 : 0);
       else bbs_stay(p.id.pub_key);
+      if (p.hint) bbs_wrong(p.id.pub_key, p.hint == 2);
+      p.hint = 0;
       p.changed = p.there = false;
       _rest = 0;   // it may have something for them
     }

@@ -277,7 +277,11 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.manage(owner, "get welcome") == ">" || w.manage(owner, "get welcome") == "> ");
   CHECK(w.manage(owner, "set welcome " + string(101, 'x')) == "Error, at most 100 letters");
   CHECK(w.manage(owner, "bbs set welcome Witaj na wzgórzu! 🌞") == "OK");
-  CHECK(w.comeBack(guest, "guest") == "Witaj na wzgórzu! 🌞\nNew here? Write REGISTER and a name|");
+  // Who gets in with a wrong word hears that it was wrong, once for each
+  const string WRONG = "You're in as a guest. That password was wrong.|";
+  CHECK(w.comeBack(guest, "guest") == "Witaj na wzgórzu! 🌞\nNew here? Write REGISTER and a name|" + WRONG);
+  CHECK(w.comeBack(guest, "guest") == "" && w.comeBack(guest, "s3crte") == WRONG);
+  w.pass(180000);
   CHECK(w.comeBack(guest, "") == "");
   CHECK(w.manage(owner, "set welcome " + string(100, 'x')) == "OK");
   CHECK(w.ask(guest, "hello") == string(100, 'x') + "\nNew here? Write REGISTER and a name");
@@ -804,7 +808,8 @@ static void aMailbox() {
   // Nor where any word gets an answer: after a few, even the right one is just a word
   CHECK(w.logIn(owner, "s3cret") == 3 && w.manage(owner, "set guest.password") == "OK");
   for (int i = 0; i < 12; i++) CHECK(w.logIn(user, "guess") == 2);
-  CHECK(w.logIn(user, "s3cret") == 2);
+  user.got.clear();
+  CHECK(w.comeBack(user, "s3cret") == "Too many wrong passwords. Try again in an hour.|" && w.comeBack(user, "s3cret") == "");
   CHECK(w.manage(owner, "set guest.password friends") == "OK");
   w.pass(3600000);
 
