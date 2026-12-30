@@ -1059,6 +1059,42 @@ static void aMailbox() {
   CHECK(w.manage(owner, "set public.log off") == "OK");
   say("Zoe: nobody writes this down");
   CHECK(phone.all(log).size() == 3);
+  // A second radio for the same person, though nobody lets it in: the code is enough
+  Person second(7, many);
+  stranger = &second;
+  second.friends[0] = &owner;
+  second.friends[1] = &user;
+  second.meet(*board);
+  CHECK(w.logIn(second, "friends") == 2);
+  string answer = w.ask(user, "LINK");
+  size_t from = answer.find("LINK Uma ");
+  CHECK(from != string::npos);
+  CHECK(has(w.ask(second, "LINK Uma 000000"), "wrong or too old"));
+  CHECK(has(w.ask(second, answer.substr(from, 15)), "belongs to Uma"));
+  CHECK(has(w.ask(second, "W"), "Uma in Casa"));
+  had = second.got.size();
+  CHECK(w.logIn(owner, "s3cret") == 3);
+  w.ask(owner, "M Uma for both radios");
+  w.pass(60000);
+  CHECK(std::count_if(second.got.begin() + had, second.got.end(), [](const string& t) { return has(t, "for both radios"); }) == 1);
+  CHECK(std::count_if(user.got.begin(), user.got.end(), [](const string& t) { return has(t, "for both radios"); }) == 1);
+  w.ask(second, "written on the second one");
+  w.pass(60000);
+  CHECK(std::count(owner.got.begin(), owner.got.end(), "Guest: written on the second one") == 1);
+  // The first one is lost. After a restart too, everything goes to the other one, and
+  // people still see who writes
+  CHECK(has(w.ask(second, "UNLINK 1"), "Done"));
+  restart();
+  second.friends[1] = &second;
+  owner.friends[1] = &second;
+  had = second.got.size();
+  size_t lost = user.got.size();
+  CHECK(w.logIn(owner, "s3cret") == 3);
+  w.ask(owner, "M Uma only for the second");
+  w.pass(7200000);
+  CHECK(std::count_if(second.got.begin() + had, second.got.end(), [](const string& t) { return has(t, "only for the second"); }) == 1);
+  CHECK(user.got.size() == lost);
+  CHECK(has(w.ask(second, "W"), "Uma in Casa"));
   // The owner hears posts by themselves
   w.pass(600000);
   CHECK(std::count(owner.got.begin(), owner.got.end(), "Guest: From the app 11") == 1);

@@ -80,6 +80,8 @@ private:
     getRNG()->random((uint8_t*)&seed, sizeof(seed));
     if (!_store.open(seed)) return false;
     greet();
+    getRNG()->random(bbs_input(), 64);
+    bbs_mix(64);
     rememberAll();
     _sweeping = true;
     return true;

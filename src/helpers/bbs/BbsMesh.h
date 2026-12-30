@@ -50,6 +50,8 @@ uint32_t bbs_ask(const uint8_t* key, uint32_t len, uint32_t sent, uint32_t most,
 uint32_t bbs_logs();
 uint32_t bbs_set_log(uint32_t on);
 uint32_t bbs_heard(uint32_t len, uint64_t ms, uint32_t unix_time);
+/// Random bytes in bbs_input(), for the codes that link another radio to an account.
+void bbs_mix(uint32_t len);
 uint32_t bbs_last_sent(const uint8_t* key);
 /// None of these dates is later than now after this.
 void bbs_forgive(uint32_t now);
