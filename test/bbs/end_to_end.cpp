@@ -694,7 +694,7 @@ static void aMailbox() {
   // Somebody recorded a message, and sends it again after a restart
   string raw;
   uint32_t tries = 0;
-  user.sendMessage(*user.room(), user.rtc.getCurrentTimeUnique(), 0, "D 1", tries, user.wait);
+  user.sendMessage(*user.room(), user.rtc.getCurrentTimeUnique(), 0, "Said once", tries, user.wait);
   while (raw.empty()) { w.pass(1); if (two.sending) raw = two.out; }
   w.pass(8000);
   w.pass(1200000);
@@ -702,12 +702,42 @@ static void aMailbox() {
   w.pass(5000);
   restart();
   w.pass(5000);
-  int answers = mast.sent;
-  size_t had = user.got.size();
+  size_t had = owner.got.size();
   mast.in.push_back(raw);
   w.pass(20000);
-  CHECK(mast.sent == answers && user.got.size() == had);
+  CHECK(owner.got.size() == had);
   CHECK(w.ask(user, "PING").find("pong") == 0);   // while the real one still gets through
+
+  // The same with commands, which leave no message: letting somebody in who was
+  // thrown out right after, and the power goes at once. Also with the login
+  Person eva(50, many);
+  stranger = &eva;
+  eva.meet(*board);
+  auto record = [&](Chip& chip, const std::function<void()>& what) {
+    string raw;
+    what();
+    while (raw.empty()) { w.pass(1); if (chip.sending) raw = chip.out; }
+    w.pass(8000);
+    return raw;
+  };
+  w.pass(200000);
+  CHECK(w.logIn(owner, "s3cret") == 3 && has(w.ask(owner, ".A Uma"), "Done"));
+  CHECK(w.logIn(eva, "friends") == 2 && has(w.ask(eva, "REGISTER Eva"), "admin must approve"));
+  string came = record(two, [&] { user.sendLogin(*user.room(), "ourhouse", user.wait); });
+  string let_in = record(two, [&] { user.sendMessage(*user.room(), user.rtc.getCurrentTimeUnique(), 0, "V Eva", tries, user.wait); });
+  CHECK(has(w.ask(eva, "W"), "Eva in Lobby"));
+  CHECK(has(w.ask(user, "BAN Eva"), "Done") && w.ask(eva, "W") == "");
+  restart();
+  w.pass(5000);
+  for (const string& r : {let_in, came, let_in}) {
+    mast.in.push_back(r);
+    w.pass(15000);
+  }
+  CHECK(w.logIn(owner, "s3cret") == 3 && has(w.ask(owner, "U"), "Eva banned"));
+  CHECK(w.logIn(user, "ourhouse") == 2 && has(w.ask(user, "P"), "Waiting"));   // while the real one goes on
+  CHECK(has(w.ask(owner, "V Uma"), "Done"));   // an ordinary user again
+  stranger = nullptr;
+  w.pass(200000);
 
   // Trying passwords doesn't get anybody far, also if they are known here
   for (int i = 0; i < 12; i++) CHECK(w.logIn(user, "guess") == -1);

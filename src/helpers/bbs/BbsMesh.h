@@ -40,7 +40,8 @@ void bbs_greet(uint32_t len);
 uint32_t bbs_accounts();
 uint32_t bbs_account(uint32_t i, uint8_t* key);
 uint32_t bbs_account_of(uint8_t* key, uint32_t len);
-uint32_t bbs_last_date();
+/// When they last changed something, by their own clock, or 0.
+uint32_t bbs_last_sent(const uint8_t* key);
 }
 
 #ifndef BBS_PEOPLE
@@ -153,6 +154,10 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     p->path_len = NO_PATH;
     p->hash_size = 1;
     p->scoped = scopeFor(nullptr, p->scope);   // until a question says otherwise
+    // What somebody recorded before the board restarted must not work again. Apps
+    // write the phone's time on messages, and radios their own on a login
+    p->last_message = bbs_last_sent(id.pub_key);
+    p->last_request = p->last_message > 600 ? p->last_message - 600 : 0;
     return p;
   }
 
@@ -439,16 +444,14 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       if (p) p->wrong++;
       return;   // as MeshCore does: no answer
     }
-    if (p && when <= p->last_request) return;   // an old one, played again
     p = add(sender);
+    if (when <= p->last_request) return;   // an old one, played again
     memcpy(p->secret, secret, PUB_KEY_SIZE);
     p->has_secret = true;
     p->role = role;
     p->user |= user;
     p->wrong += missed;
     p->last_request = when;
-    // Whoever knows the password may also have a clock that is behind
-    if (p->last_message > when) p->last_message = when;
     p->used = ++_uses;
     cameFrom(*p, pkt);
     if (pkt->isRouteFlood()) p->path_len = NO_PATH;
@@ -638,12 +641,8 @@ protected:
   float getAirtimeBudgetFactor() const override { return 49; }
   unsigned long getDutyCycleWindowMs() const override { return 1800000; }
 
-  // Messages from before the restart must not pass for new ones. Clocks differ by
-  // a few minutes, and after a login the one of that person counts.
   Person* remember(const uint8_t* key) {
     Person* p = add(mesh::Identity(key));
-    uint32_t last = bbs_last_date();
-    if (p->last_message == 0 && last > 600) p->last_message = last - 600;
     if (p->role == 0) p->role = MEMBER;
     return p;
   }
