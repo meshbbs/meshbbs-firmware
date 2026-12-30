@@ -2,100 +2,155 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
-#include <CustomLFS_QSPIFlash.h>
+#include <Arduino.h>
+#include <nrfx_qspi.h>
 
 extern "C" {
 uint32_t bbs_open(uint32_t seed);
 uint32_t bbs_untidy();
 void bbs_tidy();
 uint32_t bbs_sweep();
+uint32_t bbs_accounts();
+uint32_t bbs_log_size();
+uint32_t bbs_log_number();
 uint32_t bbs_chip_size();
 uint32_t bbs_chip_read(uint32_t at, uint8_t *to, uint32_t len);
 uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len);
 uint32_t bbs_chip_erase(uint32_t at);
 }
 
-// MeshCore's library knows the chip and how to talk to it, but also insists on a
-// file system. It gets the last 16 KB for that, which nobody uses. Everything
-// before that is for the log.
-class BbsChip : public CustomLFS_QSPIFlash {
-  static const uint32_t SECTOR = 4096, SPARE = 4;
+// Every request waits for its own answer, and the next one until the chip has
+// really finished. MeshCore's library for this chip isn't used here: it takes any
+// sign of life for the answer, also from switching the connection on, and then
+// hands over bytes that haven't arrived yet.
+class BbsChip {
+  static const uint32_t SPARE = 16384;   // at the end, was a file system once
+  uint8_t _id[3] = {};
+  uint32_t _size = 0, _errors = 0;
+  bool _open = false;
 
-  static uint32_t place(const struct lfs_config *c, lfs_block_t block) {
-    return ((BbsChip *)c->context)->room() + block * SECTOR;
-  }
-  static int fsRead(const struct lfs_config *c, lfs_block_t b, lfs_off_t off, void *to, lfs_size_t n) {
-    return ((BbsChip *)c->context)->rawRead(place(c, b) + off, to, n) ? 0 : -1;
-  }
-  static int fsWrite(const struct lfs_config *c, lfs_block_t b, lfs_off_t off, const void *from, lfs_size_t n) {
-    return ((BbsChip *)c->context)->rawWrite(place(c, b) + off, from, n) ? 0 : -1;
-  }
-  static int fsErase(const struct lfs_config *c, lfs_block_t b) {
-    return ((BbsChip *)c->context)->rawErase(place(c, b)) ? 0 : -1;
-  }
-  static int fsSync(const struct lfs_config *) { return 0; }
-
-  void _configure_lfs() override {
-    static uint32_t reading[64], writing[64], looking[8];
-    memset(&_lfs_config, 0, sizeof(_lfs_config));
-    _lfs_config.context = this;
-    _lfs_config.read = fsRead;
-    _lfs_config.prog = fsWrite;
-    _lfs_config.erase = fsErase;
-    _lfs_config.sync = fsSync;
-    _lfs_config.read_size = _lfs_config.prog_size = sizeof(reading);
-    _lfs_config.block_size = SECTOR;
-    _lfs_config.block_count = SPARE;
-    _lfs_config.lookahead = 32;
-    _lfs_config.read_buffer = reading;
-    _lfs_config.prog_buffer = writing;
-    _lfs_config.lookahead_buffer = looking;
-  }
-
-  // The chip hardly uses power when idle, but the processor's connection to it
-  // does, for as long as it is open. So it only is while needed.
-  bool _closed = false, _stay_open = false;
-
-  bool open() {
-    if (!_closed) return true;
-    for (int tries = 0; tries < 3; tries++) {
-      NRF_QSPI->INTENCLR = 1;
-      NRF_QSPI->ENABLE = 1;
-      NRF_QSPI->EVENTS_READY = 0;
-      NRF_QSPI->TASKS_ACTIVATE = 1;
-      if (waitForQSPIReady()) {
-        NRF_QSPI->EVENTS_READY = 0;
-        _closed = false;
-        return true;
-      }
-      // Messages are worth more than power: don't try this again
-      _stay_open = true;
-      NRF_QSPI->ENABLE = 0;
+  static bool answered(uint32_t ms) {
+    for (uint32_t i = 0; i < 200 + ms; i++) {
+      if (nrf_qspi_event_check(NRF_QSPI, NRF_QSPI_EVENT_READY)) return true;
+      // Reading takes less than a millisecond. For the rest, let others work
+      if (i < 200) delayMicroseconds(10);
+      else delay(1);
     }
     return false;
   }
 
-public:
-  uint32_t room() const { return getFlashSize() - SPARE * SECTOR; }
+  static bool ask(uint8_t code, uint8_t *answer, uint8_t len) {
+    nrf_qspi_cinstr_conf_t c = {};
+    c.opcode = code;
+    c.length = (nrf_qspi_cinstr_len_t)(len + 1);
+    c.io2_level = c.io3_level = true;   // low would mean: protect yourself, and wait
+    return nrfx_qspi_cinstr_xfer(&c, NULL, answer) == NRFX_SUCCESS;
+  }
 
-  /** \brief  Nothing to read or write for now. The next time opens it again. */
+  // Writing and erasing go on inside the chip after it has got its orders
+  static bool idle(uint32_t ms) {
+    for (uint32_t i = 0; i < 200 + ms; i++) {
+      uint8_t status = 0xFF;
+      if (!ask(0x05, &status, 1)) return false;
+      if (!(status & 1)) return true;
+      if (i < 200) delayMicroseconds(10);
+      else delay(1);
+    }
+    return false;
+  }
+
+  // The last byte is the size, as a power of two
+  bool isKnown() {
+    uint8_t id[3] = {}, again[3] = {};
+    if (!ask(0x9F, id, 3) || !ask(0x9F, again, 3) || memcmp(id, again, 3) != 0) return false;
+    if (_size) return memcmp(id, _id, 3) == 0;
+    if (id[0] == 0 || id[0] == 0xFF || id[2] < 0x11 || id[2] > 0x18) return false;
+    memcpy(_id, id, 3);
+    _size = 1u << id[2];
+    return true;
+  }
+
+  bool open() {
+    if (_open) return true;
+    nrfx_qspi_config_t c = {};
+    c.pins.sck_pin = g_ADigitalPinMap[PIN_QSPI_SCK];
+    c.pins.csn_pin = g_ADigitalPinMap[PIN_QSPI_CS];
+    c.pins.io0_pin = g_ADigitalPinMap[PIN_QSPI_IO0];
+    c.pins.io1_pin = g_ADigitalPinMap[PIN_QSPI_IO1];
+    c.pins.io2_pin = g_ADigitalPinMap[PIN_QSPI_IO2];
+    c.pins.io3_pin = g_ADigitalPinMap[PIN_QSPI_IO3];
+    c.prot_if.readoc = NRF_QSPI_READOC_FASTREAD;
+    c.prot_if.writeoc = NRF_QSPI_WRITEOC_PP;
+    c.prot_if.addrmode = NRF_QSPI_ADDRMODE_24BIT;
+    c.phy_if.sck_freq = NRF_QSPI_FREQ_32MDIV2;
+    c.phy_if.spi_mode = NRF_QSPI_MODE_0;
+    for (int tries = 0; tries < 3; tries++) {
+      // This waits until the connection is up. After a restart the chip may still
+      // be asleep, or erasing something
+      _open = true;
+      if (nrfx_qspi_init(&c, NULL, NULL) == NRFX_SUCCESS && ask(0xAB, NULL, 0)) {
+        delayMicroseconds(50);
+        if (idle(1000) && isKnown()) return true;
+      }
+      close();
+      _errors++;
+      delay(1);
+    }
+    return false;
+  }
+
+  // After a failure, whatever is still on its way must not arrive later
+  bool perform(nrf_qspi_task_t task, uint32_t ms) {
+    nrf_qspi_event_clear(NRF_QSPI, NRF_QSPI_EVENT_READY);
+    nrf_qspi_task_trigger(NRF_QSPI, task);
+    if (answered(ms) && (task == NRF_QSPI_TASK_READSTART || idle(ms))) return true;
+    close();
+    _errors++;
+    return false;
+  }
+
+public:
+  uint32_t room() { return _size || open() ? _size - SPARE : 0; }
+
+  /** \brief  Nothing to read or write for now. The next time opens it again.
+   *
+   *  The chip hardly uses power when idle, but the processor's connection to it
+   *  does, for as long as it is open. */
   void close() {
-    if (_closed || _stay_open || !_qspi_initialized) return;
+    if (!_open) return;
+    _open = false;
     // Otherwise the chip might take noise for a command
     digitalWrite(PIN_QSPI_CS, HIGH);
     pinMode(PIN_QSPI_CS, OUTPUT);
-    NRF_QSPI->INTENCLR = 1;
-    NRF_QSPI->TASKS_DEACTIVATE = 1;
+    nrf_qspi_task_trigger(NRF_QSPI, NRF_QSPI_TASK_DEACTIVATE);
 #ifdef NRF52_PLATFORM
     *(volatile uint32_t *)0x40029054 = 1;   // anomaly 122: it would go on using power
 #endif
-    NRF_QSPI->ENABLE = 0;
-    _closed = true;
+    nrfx_qspi_uninit();
   }
 
-  bool read(uint32_t at, uint8_t *to, uint32_t len) { return open() && rawRead(at, to, len); }
-  bool write(uint32_t at, const uint8_t *from, uint32_t len) { return open() && rawWrite(at, from, len); }
-  bool erase(uint32_t at) { return open() && rawErase(at); }
+  bool read(uint32_t at, uint8_t *to, uint32_t len) {
+    if (!open()) return false;
+    nrf_qspi_read_buffer_set(NRF_QSPI, to, len, at);
+    return perform(NRF_QSPI_TASK_READSTART, 100);
+  }
+  bool write(uint32_t at, const uint8_t *from, uint32_t len) {
+    if (!open()) return false;
+    nrf_qspi_write_buffer_set(NRF_QSPI, from, len, at);
+    return perform(NRF_QSPI_TASK_WRITESTART, 100);
+  }
+  bool erase(uint32_t at) {
+    if (!open()) return false;
+    nrf_qspi_erase_ptr_set(NRF_QSPI, at, NRF_QSPI_ERASE_LEN_4KB);
+    return perform(NRF_QSPI_TASK_ERASESTART, 2000);
+  }
+
+  /** \brief  How the chip and the log on it are doing. */
+  void print(char *to, size_t most) {
+    snprintf(to, most, "> chip %02X%02X%02X, %u KB, log %u of %u KB in half %u, moved %u times, %u accounts, %u errors", _id[0], _id[1], _id[2],
+      (unsigned)(_size / 1024), (unsigned)(bbs_log_size() + 1023) / 1024, (unsigned)(room() / 2048), (unsigned)(bbs_log_number() + 1) % 2,
+      (unsigned)bbs_log_number() - 1, (unsigned)bbs_accounts(), (unsigned)_errors);
+  }
 };
 
 static BbsChip bbs_chip;
@@ -106,14 +161,14 @@ uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len) { return
 uint32_t bbs_chip_erase(uint32_t at) { return bbs_chip.erase(at); }
 
 class BbsStore {
-  bool _runs = false;
 public:
   /** \brief  Starts the board, also again. The chip only runs once this is called. */
-  bool open(uint32_t seed) { return (_runs || (_runs = bbs_chip.begin())) && bbs_open(seed) == 1; }
+  bool open(uint32_t seed) { return bbs_open(seed) == 1; }
   bool untidy() { return bbs_untidy(); }
   /** \brief  Erases a little of what the board has moved away from. False once nothing is left. */
   bool sweep() { return bbs_sweep() == 1; }
   void rest() { bbs_chip.close(); }
+  void print(char* to, size_t most) { bbs_chip.print(to, most); }
   static const bool SAVES_TOGETHER = false;
   // Every message goes to a fresh place, so there is no reason to wait
   uint32_t unsaved() const { return 0; }

@@ -165,6 +165,15 @@ struct Person : Parts, BaseChatMesh {
 
 // What stays when the power goes: the files and the flash chip
 static Files files;
+
+// The power goes, or the radio restarts
+static void powerCut() {
+  files.powerCut();
+#ifndef BBS_FILES
+  the_chip.powerCut();
+  bbs_chip = BbsChip();
+#endif
+}
 static TransportKeyStore keys;
 static RegionMap regions(keys);
 static TransportKey usual_region = {};
@@ -254,7 +263,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   // Fresh from the box: nobody there, and the chip isn't even running
   CHECK(!board->isOn());
 #ifndef BBS_FILES
-  CHECK(bbs_chip.started == 0);
+  CHECK(the_chip.opened == 0);
 #endif
   CHECK(w.logIn(guest, "") == -1);
   // Without a password there is no admin, also not with the one everybody knows
@@ -379,7 +388,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
 
   // The power goes, and comes back
   w.pass(3601000);
-  files.powerCut();
+  powerCut();
   mesh::Identity key = board->self_id;
   int writes = files.writes;
   board.reset();
@@ -394,7 +403,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.manage(owner, "get owner.info") == "> Olive|olive@example.org");
   CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
   CHECK(board->order("off") == "OK, off");
-  files.powerCut();
+  powerCut();
   board.reset();
   board.reset(new TheBoard(radio));
   CHECK(!board->isOn());
@@ -408,14 +417,14 @@ static void quiet(World& w, int& sent) {
   int before = sent;
   woken = 0;
 #ifndef BBS_FILES
-  int uses = bbs_chip.uses;
+  int uses = the_chip.uses;
 #endif
   w.pass(1800000);
   CHECK(sent == before);
   CHECK(woken >= 29 && woken <= 40);   // once a minute
 #ifndef BBS_FILES
-  CHECK(bbs_chip.uses == uses && !NRF_QSPI->ENABLE);
-  CHECK(bbs_chip.opened > 5 && bbs_chip.misuses == 0);
+  CHECK(the_chip.uses == uses && !the_chip.connected);
+  CHECK(the_chip.opened > 5 && the_chip.misuses == 0);
 #endif
 }
 
@@ -511,7 +520,7 @@ static void fromTheMenu() {
 
   // A power cut only undoes what came after the last save
   auto cut = [&](const char* text) {
-    files.powerCut();
+    powerCut();
     BbsStore again;
     again.use(&files);
     CHECK(again.open(9));
@@ -599,12 +608,12 @@ static void fromTheMenu() {
 }
 #else
 static void aSlowChip(World& w, Person& guest) {
-  // Should the chip not answer at once, nothing is lost, and it stays awake
+  // Should the chip not answer at once, nothing is lost
   CHECK(w.logIn(guest, "friends") == 2);
-  bbs_chip.failures = 1;
-  CHECK(w.ask(guest, "Did this arrive?") == "");
+  the_chip.failures = 1;
+  CHECK(w.ask(guest, "Did this arrive?") == "" && the_chip.failures == 0);
   CHECK(has(w.ask(guest, "R"), "Did this arrive?"));
-  CHECK(NRF_QSPI->ENABLE && bbs_chip.misuses == 0);
+  CHECK(the_chip.misuses == 0);
 }
 #endif
 static void whoWeHear() {
@@ -659,7 +668,7 @@ static void aMailbox() {
   for (Chip* c : {&one, &two, &many}) inReach(mast, *c);
   w.all = {[&] { repeater.loop(); }, [&] { if (board) board->loop(62.5, 8); }, [&] { owner.loop(); }, [&] { user.loop(); }, [&] { if (stranger) stranger->loop(); }};
   auto restart = [&] {
-    files.powerCut();
+    powerCut();
     board.reset();
     board.reset(new TheBoard(radio));
   };
@@ -871,23 +880,45 @@ static void aMailbox() {
   auto halves = [] {
     const size_t half = ((2 << 20) - 16384) / 2;
     int n = 0;
-    for (size_t at : {size_t(0), half}) n += std::any_of(&bbs_chip.all[at], &bbs_chip.all[at] + half, [](uint8_t b) { return b != 0xFF; });
+    for (size_t at : {size_t(0), half}) n += std::any_of(&the_chip.all[at], &the_chip.all[at] + half, [](uint8_t b) { return b != 0xFF; });
     return n;
   };
   w.pass(60000);
-  CHECK(halves() == 1 && !NRF_QSPI->ENABLE);
-  int before_it = bbs_chip.uses;
+  CHECK(halves() == 1 && !the_chip.connected);
+  int before_it = the_chip.uses;
   CHECK(has(board->order("tidy"), "OK, took ") && halves() == 2);
-  CHECK(bbs_chip.uses - before_it < 300);   // looking at the whole chip alone would be 1000
+  CHECK(the_chip.uses - before_it < 300);   // looking at the whole chip alone would be 1000
   int most = 0, steps = 0;
   for (; halves() == 2 && steps < 60000; steps++) {
-    int erased = bbs_chip.erased, uses = bbs_chip.uses;
+    int erased = the_chip.erased, uses = the_chip.uses;
     w.pass(1);
-    CHECK(bbs_chip.erased - erased <= 1);
-    most = std::max(most, bbs_chip.uses - uses);
+    CHECK(the_chip.erased - erased <= 1);
+    most = std::max(most, the_chip.uses - uses);
   }
   CHECK(halves() == 1 && most <= 10);
   CHECK(has(w.ask(user, "R"), "Who was that?"));
+
+  // On 2026-12-30 the real chip lost everything at every restart, before anything was
+  // cleaned and after, because the board didn't wait for the answers
+  for (int i = 0; i < 4; i++) {
+    if (i % 2) CHECK(has(board->order("tidy"), "OK, took "));
+    if (i > 1) w.pass(120000);
+    restart();
+    CHECK(has(w.ask(user, "R"), "Who was that?") && has(board->order("chip"), "4 accounts, 0 errors"));
+  }
+  // A chip that doesn't answer at all may still have everything
+  std::vector<uint8_t> all = the_chip.all;
+  powerCut();
+  board.reset();
+  the_chip.failures = 1000;
+  board.reset(new TheBoard(radio));
+  CHECK(!board->isOn() && the_chip.all == all);
+  the_chip.failures = 0;
+  restart();
+  CHECK(board->isOn() && has(w.ask(user, "R"), "Who was that?"));
+  string chip = board->order("chip");
+  CHECK(chip.find("> chip 856015, 2048 KB, log 1 of 1016 KB in half ") == 0 && has(chip, "4 accounts, 0 errors"));
+  CHECK(the_chip.misuses == 0);
 #endif
   CHECK(mast.mistakes == 0);
 }

@@ -238,6 +238,8 @@ public:
     } else if (strcmp(c, "status") == 0) {
       snprintf(reply, most, "> %s: %s", prefs.name, isOn() ? "on" : "off");
 #ifndef BBS_FILES
+    } else if (strcmp(c, "chip") == 0 && isOn()) {
+      _store.print(reply, most);
     } else if (strcmp(c, "tidy") == 0 && isOn()) {
       // Happens by itself when the chip is nearly full. The radio hears nothing
       // meanwhile, so this is to find out how long that is
