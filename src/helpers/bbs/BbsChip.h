@@ -145,11 +145,19 @@ public:
     return perform(NRF_QSPI_TASK_ERASESTART, 2000);
   }
 
-  /** \brief  How the chip and the log on it are doing. */
+  // How long tidying took the last time, in ms
+  uint32_t tidied = 0;
+
+  /** \brief  How the chip and the log on it are doing, and how much of the stack was never used. */
   void print(char *to, size_t most) {
-    snprintf(to, most, "> chip %02X%02X%02X, %u KB, log %u of %u KB in half %u, moved %u times, %u accounts, %u errors", _id[0], _id[1], _id[2],
+#ifdef NRF52_PLATFORM
+    unsigned stack = uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
+#else
+    unsigned stack = 0;
+#endif
+    snprintf(to, most, "> chip %02X%02X%02X, %u KB, log %u of %u KB in half %u, moved %u times, last %u ms, %u accounts, %u errors, stack left %u", _id[0], _id[1], _id[2],
       (unsigned)(_size / 1024), (unsigned)(bbs_log_size() + 1023) / 1024, (unsigned)(room() / 2048), (unsigned)(bbs_log_number() + 1) % 2,
-      (unsigned)bbs_log_number() - 1, (unsigned)bbs_accounts(), (unsigned)_errors);
+      (unsigned)bbs_log_number() - 1, (unsigned)tidied, (unsigned)bbs_accounts(), (unsigned)_errors, stack);
   }
 };
 

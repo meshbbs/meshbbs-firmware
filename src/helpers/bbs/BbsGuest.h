@@ -39,6 +39,7 @@ private:
   float _bw = 250;
   uint8_t _sf = 10;
   bool _sweeping = false;
+  bool _tidy = false;   // the owner wants it now
   uint32_t _swept = 0;
 
   BbsStore _store;
@@ -199,13 +200,22 @@ public:
     return true;
   }
 
-  bool hasPendingWork() const { return isOn() && (_sweeping || BbsMesh::hasPendingWork()); }
+  bool hasPendingWork() const { return isOn() && (_tidy || _sweeping || BbsMesh::hasPendingWork()); }
 
   void loop(float bw_khz, uint8_t sf) {
     if (!isOn()) return;
     _bw = bw_khz;
     _sf = sf;
     BbsMesh::loop();
+#ifndef BBS_FILES
+    if (_tidy) {
+      _tidy = false;
+      uint32_t from = millis();
+      bbs_tidy();
+      if (!open()) return (void)turn(_works = false);
+      bbs_chip.tidied = millis() - from;
+    }
+#endif
     if (!BbsMesh::hasPendingWork()) sweep();
     if (!BbsMesh::hasPendingWork()) _store.rest();
     saveInTime();
@@ -245,10 +255,8 @@ public:
     } else if (strcmp(c, "tidy") == 0 && isOn()) {
       // Happens by itself when the chip is nearly full. The radio hears nothing
       // meanwhile, so this is to find out how long that is
-      uint32_t from = millis();
-      bbs_tidy();
-      if (!open()) turn(_works = false);
-      snprintf(reply, most, isOn() ? "OK, took %u ms" : "Error, the flash chip doesn't work", (unsigned)(millis() - from));
+      _tidy = true;
+      snprintf(reply, most, "OK, now. How long it took: bbs chip");
 #endif
     } else if (strcmp(c, "clock") == 0 && isOn()) {
       bool ok = forgive();

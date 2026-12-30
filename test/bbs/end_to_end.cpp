@@ -944,11 +944,17 @@ static void aMailbox() {
   CHECK(has(w.ask(user, "W"), "Uma in Casa"));
 
   // Tidying up in between loses nothing, and nobody has to come back
+  auto tidy = [&] {
+#ifndef BBS_FILES
+    CHECK(has(board->order("tidy"), "OK, now"));
+    w.pass(1);
+#endif
+  };
   user.got.clear();
   two.deaf = true;
   CHECK(w.ask(owner, "Last one") == "");
   w.pass(60000);
-  CHECK(has(board->order("tidy"), "OK, took "));
+  tidy();
   two.deaf = false;
   w.pass(60000);
   CHECK(user.got.size() == 1 && user.got[0] == "Owner: Last one");
@@ -964,7 +970,8 @@ static void aMailbox() {
   w.pass(60000);
   CHECK(halves() == 1 && !the_chip.connected);
   int before_it = the_chip.uses;
-  CHECK(has(board->order("tidy"), "OK, took ") && halves() == 2);
+  tidy();
+  CHECK(halves() == 2);
   CHECK(the_chip.uses - before_it < 300);   // looking at the whole chip alone would be 1000
   int most = 0, steps = 0;
   for (; halves() == 2 && steps < 60000; steps++) {
@@ -979,7 +986,7 @@ static void aMailbox() {
   // On 2026-12-30 the real chip lost everything at every restart, before anything was
   // cleaned and after
   for (int i = 0; i < 4; i++) {
-    if (i % 2) CHECK(has(board->order("tidy"), "OK, took "));
+    if (i % 2) tidy();
     if (i > 1) w.pass(120000);
     restart();
     CHECK(has(w.ask(user, "R"), "Who was that?") && has(board->order("chip"), "4 accounts, 0 errors"));

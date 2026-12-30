@@ -122,6 +122,16 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // there is still enough of the stack left.
   struct Frame { uint8_t len, data[FRAME]; } _msgs[FRAMES], _news[FRAMES];
   bool _knock = false;   // a message came that the board doesn't know about
+  // What an app asked, for loop() too: the board needs 2 KB of stack for some answers, and
+  // all of this radio's loop has 4. If another one comes before that, its app asks again
+  struct {
+    bool waiting, flood;
+    uint8_t len, path_len, key[PUB_KEY_SIZE], path[MAX_PATH_SIZE], text[FRAME];
+    uint32_t when;
+  } _question = {};
+  // The same for what admins want: start or stop the log, forgive wrong clocks
+  int8_t _log_wanted = -1;
+  uint32_t _forgive = 0;
   uint8_t _msg_first = 0, _msg_count = 0, _news_first = 0, _news_count = 0;
 
   static bool push(Frame* q, uint8_t first, uint8_t& count, const Frame& f) {
@@ -227,8 +237,11 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
 
   // The answer to something that came by flood also says which way it took
   void answer(Person& to, mesh::Packet* asked, const uint8_t* data, size_t len) {
-    if (asked->isRouteFlood()) {
-      mesh::Packet* p = createPathReturn(to.id, secretOf(to), asked->path, asked->path_len, PAYLOAD_TYPE_RESPONSE, data, len);
+    answer(to, asked->isRouteFlood(), asked->path, asked->path_len, data, len);
+  }
+  void answer(Person& to, bool flood, const uint8_t* path, uint8_t path_len, const uint8_t* data, size_t len) {
+    if (flood) {
+      mesh::Packet* p = createPathReturn(to.id, secretOf(to), path, path_len, PAYLOAD_TYPE_RESPONSE, data, len);
       if (p) floodTo(to, p, REPLY_DELAY);
     } else {
       deliver(to, createDatagram(PAYLOAD_TYPE_RESPONSE, to.id, secretOf(to), data, len), REPLY_DELAY);
@@ -236,6 +249,21 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   }
 
   // Between the board and this radio
+
+  void __attribute__((noinline)) askBoard() {
+    _question.waiting = false;
+    Person* p = find(_question.key, PUB_KEY_SIZE);
+    if (!p) return;
+    memcpy(bbs_input(), _question.text, _question.len);
+    // By flood the answer also carries the way back
+    size_t n = bbs_ask(p->id.pub_key, _question.len, _question.when, _question.flood ? ANSWER_BY_FLOOD : ANSWER, _ms, getRTCClock()->getCurrentTime());
+    if (n == 0 || n > ANSWER) return;
+    uint8_t r[4 + ANSWER];
+    memcpy(r, &_question.when, 4);
+    memcpy(r + 4, bbs_output(), n);
+    _rest = 0;   // there may be a message to hand out now
+    answer(*p, _question.flood, _question.path, _question.path_len, r, 4 + n);
+  }
 
   void tell(const uint8_t* data, uint8_t len) {
     uint8_t* in = bbs_input();
@@ -516,16 +544,14 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       p.last_request = when;
       p.used = ++_uses;
       if (data[4] == ASK_BOARD) {
-        // By flood the answer also carries the way back
-        uint8_t r[4 + ANSWER];
-        memcpy(r, &when, 4);
-        size_t n = len - 5 < FRAME ? len - 5 : FRAME;
-        memcpy(bbs_input(), data + 5, n);
-        n = bbs_ask(p.id.pub_key, n, when, pkt->isRouteFlood() ? ANSWER_BY_FLOOD : ANSWER, _ms, getRTCClock()->getCurrentTime());
-        if (n == 0 || n > ANSWER) return;
-        memcpy(r + 4, bbs_output(), n);
-        _rest = 0;   // there may be a message to hand out now
-        answer(p, pkt, r, 4 + n);
+        if (_question.waiting) return;
+        _question.waiting = true;
+        _question.flood = pkt->isRouteFlood();
+        _question.when = when;
+        _question.path_len = mesh::Packet::copyPath(_question.path, pkt->path, pkt->path_len);
+        memcpy(_question.key, p.id.pub_key, PUB_KEY_SIZE);
+        _question.len = len - 5 < FRAME ? len - 5 : FRAME;
+        memcpy(_question.text, data + 5, _question.len);
         return;
       }
       if (tooMany(p)) return;
@@ -778,7 +804,7 @@ public:
       limit(_people[i].last_message);
       limit(_people[i].last_request);
     }
-    bbs_forgive(now);
+    _forgive = now;
     return true;
   }
 
@@ -836,10 +862,11 @@ public:
     } else if (strcmp(c, "get owner.info") == 0) {
       snprintf(reply, most, "> %s", owner_info);
     } else if (strcmp(c, "set public.log on") == 0 || strcmp(c, "set public.log off") == 0) {
-      changed = bbs_set_log(c[16] == 'n');
-      snprintf(reply, most, changed ? "OK" : "Error, no space for another room");
+      _log_wanted = c[16] == 'n';
+      changed = true;
+      snprintf(reply, most, "OK");
     } else if (strcmp(c, "get public.log") == 0) {
-      snprintf(reply, most, "> %s", bbs_logs() ? "on" : "off");
+      snprintf(reply, most, "> %s", (_log_wanted < 0 ? bbs_logs() : _log_wanted) ? "on" : "off");
     } else if ((strncmp(c, "set save", 8) == 0 || strcmp(c, "get save") == 0) && !savesTogether()) {
       snprintf(reply, most, "This board saves everything at once");
     } else if (strncmp(c, "set save ", 9) == 0 || strncmp(c, "set save.low ", 13) == 0) {
@@ -877,7 +904,7 @@ public:
   }
 
   /** \brief  True while something still has to be done, so not a good time to sleep. */
-  bool hasPendingWork() const { return _command_len > 0 || _knock || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0; }
+  bool hasPendingWork() const { return _question.waiting || _log_wanted >= 0 || _forgive || _command_len > 0 || _knock || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0; }
 
   void loop() {
     mesh::Mesh::loop();
@@ -894,8 +921,16 @@ public:
     uint32_t ms = _ms_now();
     _ms += ms - _last_ms;
     _last_ms = ms;
+    if (_log_wanted >= 0) {
+      bbs_set_log(_log_wanted);
+      _log_wanted = -1;
+    }
+    if (_forgive) bbs_forgive(_forgive);
+    _forgive = 0;
     if (_command_len > 0) {
       perform();
+    } else if (_question.waiting) {
+      askBoard();
     } else if (_knock) {
       _knock = false;
       uint8_t waiting = 0x83;
