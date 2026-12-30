@@ -289,10 +289,16 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.ask(guest, "hello?") == "New here? Write REGISTER and a name, like REGISTER anna");
   CHECK(w.comeBack(guest, "") == "");
   CHECK(w.manage(owner, "set welcome Witaj!") == "OK");
-  CHECK(has(w.ask(guest, "REGISTER Gus"), "admin must approve"));
-  CHECK(has(w.ask(guest, "N"), "Waiting"));
-  CHECK(has(w.ask(owner, "P"), "Gus"));
-  CHECK(has(w.ask(owner, "V Gus"), "Done"));
+  owner.got.clear();
+  CHECK(has(w.ask(guest, "REGISTER Gus"), "admin has to add you"));
+  CHECK(has(w.ask(guest, "N"), "admin has to add you"));
+  // The owner hears about it without asking, and answers with one word
+  w.pass(5000);
+  CHECK(owner.got.size() == 1 && has(owner.got[0], "Gus wants to read and write here. To allow it: ADD Gus"));
+  guest.got.clear();
+  CHECK(w.ask(owner, "ADD Gus") == "Gus is a guest now, and can read and write.");
+  w.pass(5000);
+  CHECK(guest.got.size() == 1 && has(guest.got[0], "You're in. Just write"));
   // Both are in the room: what one writes reaches the other, in their name
   owner.got.clear();
   uint32_t wrote = w.now();
@@ -336,7 +342,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(again.open(8));
   w.pass(5000);
   CHECK(has(w.ask(owner, "R"), "Anybody on the hill"));
-  CHECK(has(w.ask(owner, "H"), ".AD"));
+  CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
 
   // Managing it from the app, and nobody else can
   CHECK(w.manage(owner, "set name Hill board") == "OK");
@@ -362,9 +368,9 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   // A new password takes the old rights away, and a private board stays private
   CHECK(w.manage(owner, "password other") == "OK");
   CHECK(w.manage(owner, "set name Mine") == "");
-  CHECK(!has(w.ask(owner, "H"), ".AD"));
+  CHECK(!has(w.ask(owner, "H"), "NEWROOM <name> private"));
   CHECK(w.logIn(owner, "other") == 3);
-  CHECK(has(w.ask(owner, "H"), ".AD"));
+  CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
   CHECK(w.manage(owner, "set guest.password friends") == "OK");
 #ifndef BBS_FILES
   CHECK(w.manage(owner, "set save 30") == "This board saves everything at once" && w.manage(owner, "get save") == "This board saves everything at once");
@@ -386,7 +392,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.logIn(owner, "other") == 3);
   CHECK(w.manage(owner, "get welcome") == "> Witaj!");
   CHECK(w.manage(owner, "get owner.info") == "> Olive|olive@example.org");
-  CHECK(has(w.ask(owner, "H"), ".AD"));
+  CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
   CHECK(board->order("off") == "OK, off");
   files.powerCut();
   board.reset();
@@ -490,7 +496,7 @@ static void fromTheMenu() {
   size_t size = files.all["/bbs.log"].size();
   CHECK(size > BBS_LOG_BYTES / 2 && size <= BBS_LOG_BYTES + 1000 && !files.exists("/bbs.new"));
   CHECK(has(w.ask(owner, "R"), "number 150") && !has(w.ask(owner, "R 1"), "number 1"));
-  CHECK(has(w.ask(owner, "H"), ".AD"));
+  CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
   // The power goes between the last two steps of tidying up
   bbs_files[0]->close();
   files.rename("/bbs.log", "/bbs.new");
@@ -736,11 +742,11 @@ static void aMailbox() {
   };
   w.pass(200000);
   CHECK(w.logIn(owner, "s3cret") == 3 && has(w.ask(owner, ".A Uma"), "Done"));
-  CHECK(w.logIn(eva, "friends") == 2 && has(w.ask(eva, "REGISTER Eva"), "admin must approve"));
+  CHECK(w.logIn(eva, "friends") == 2 && has(w.ask(eva, "REGISTER Eva"), "admin has to add you"));
   string came = record(two, [&] { user.sendLogin(*user.room(), "ourhouse", user.wait); });
   string let_in = record(two, [&] { user.sendMessage(*user.room(), user.rtc.getCurrentTimeUnique(), 0, "V Eva", tries, user.wait); });
   CHECK(has(w.ask(eva, "W"), "Eva in Lobby"));
-  CHECK(has(w.ask(user, "BAN Eva"), "Done") && w.ask(eva, "W") == "");
+  CHECK(has(w.ask(user, "BAN Eva"), "Eva is banned.") && w.ask(eva, "W") == "");
   restart();
   w.pass(5000);
   for (const string& r : {let_in, came, let_in}) {
@@ -829,7 +835,7 @@ static void aMailbox() {
   CHECK(w.logIn(*stranger, "ourhouse") == 2);
   CHECK(w.logIn(owner, "s3cret") == 3);
   CHECK(w.manage(owner, "set user.password newhouse") == "OK");
-  CHECK(has(w.ask(*stranger, "REGISTER Eve"), "admin must approve"));
+  CHECK(has(w.ask(*stranger, "REGISTER Eve"), "admin has to add you"));
   stranger = nullptr;
   user.got.clear();
   CHECK(w.ask(owner, "Who was that?") == "");
