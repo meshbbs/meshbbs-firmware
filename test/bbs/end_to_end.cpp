@@ -351,7 +351,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(again.open(8));
   w.pass(5000);
   CHECK(has(w.ask(owner, "R"), "Anybody on the hill"));
-  CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
+  CHECK(has(w.ask(owner, "H"), ", NEWROOM. Type H cmd"));
 
   // Managing it from the app, and nobody else can
   CHECK(w.manage(owner, "set name Hill board") == "OK");
@@ -368,7 +368,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   // What a board doesn't have gets MeshCore's own words, not a list of commands
   CHECK(w.manage(owner, "04|get radio") == "04|??: radio" && w.manage(owner, "set lat 53.1") == "unknown config: lat 53.1");
   CHECK(has(w.manage(owner, "clock"), "Unknown command"));
-  CHECK(w.ask(guest, ".AD") == "Msgs sent here are public by default. Private msgs: M Anna hello");
+  CHECK(w.ask(guest, ".AD") == "Available cmds: M, R, D, PING, MESH. Type H cmd to learn more, like H M");
   uint32_t tag;
   owner.sendRequest(*owner.room(), 1, tag, owner.wait);
   w.pass(8000);
@@ -377,9 +377,9 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   // A new password takes the old rights away, and a private board stays private
   CHECK(w.manage(owner, "password other") == "OK");
   CHECK(w.manage(owner, "set name Mine") == "");
-  CHECK(!has(w.ask(owner, "H"), "NEWROOM <name> private"));
+  CHECK(!has(w.ask(owner, "H"), ", NEWROOM. Type H cmd"));
   CHECK(w.logIn(owner, "other") == 3);
-  CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
+  CHECK(has(w.ask(owner, "H"), ", NEWROOM. Type H cmd"));
   CHECK(w.manage(owner, "set guest.password friends") == "OK");
 #ifndef BBS_FILES
   CHECK(w.manage(owner, "set save 30") == "This board saves everything at once" && w.manage(owner, "get save") == "This board saves everything at once");
@@ -401,7 +401,7 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(w.logIn(owner, "other") == 3);
   CHECK(w.manage(owner, "get welcome") == "> Witaj!");
   CHECK(w.manage(owner, "get owner.info") == "> Olive|olive@example.org");
-  CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
+  CHECK(has(w.ask(owner, "H"), ", NEWROOM. Type H cmd"));
   CHECK(board->order("off") == "OK, off");
   powerCut();
   board.reset();
@@ -505,7 +505,7 @@ static void fromTheMenu() {
   size_t size = files.all["/bbs.log"].size();
   CHECK(size > BBS_LOG_BYTES / 2 && size <= BBS_LOG_BYTES + 1000 && !files.exists("/bbs.new"));
   CHECK(has(w.ask(owner, "R"), "number 150") && !has(w.ask(owner, "R 1"), "number 1"));
-  CHECK(has(w.ask(owner, "H"), "NEWROOM <name> private"));
+  CHECK(has(w.ask(owner, "H"), ", NEWROOM. Type H cmd"));
   // The power goes between the last two steps of tidying up
   bbs_files[0]->close();
   files.rename("/bbs.log", "/bbs.new");
