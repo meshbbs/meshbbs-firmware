@@ -570,6 +570,15 @@ static void fromTheMenu() {
     CHECK(w.logIn(owner, password.c_str()) == 3);
     CHECK(w.manage(owner, "get save") == "> after 60 min, or 10 min below 3.50 V");
   }
+  // And from before commands from the admin page had a date
+  CHECK(w.manage(owner, "set user.password ourhouse") == "OK");
+  string before = files.all["/bbs_prefs"].substr(0, 2 + offsetof(BbsPrefs, managed));
+  before[0] = 4;
+  board.reset();
+  files.all["/bbs_prefs"] = files.safe["/bbs_prefs"] = before;
+  board.reset(new TheBoard(radio));
+  CHECK(board->isOn() && string(board->prefs.user_password) == "ourhouse" && board->prefs.managed == 0);
+  CHECK(w.logIn(owner, password.c_str()) == 3 && w.manage(owner, "set save 60") == "OK" && board->prefs.managed > 0);
   // Half a file is no settings at all
   string half = files.all["/bbs_prefs"].substr(0, 40);
   board.reset();
@@ -736,6 +745,44 @@ static void aMailbox() {
   CHECK(w.logIn(owner, "s3cret") == 3 && has(w.ask(owner, "U"), "Eva banned"));
   CHECK(w.logIn(user, "ourhouse") == 2 && has(w.ask(user, "P"), "Waiting"));   // while the real one goes on
   CHECK(has(w.ask(owner, "V Uma"), "Done"));   // an ordinary user again
+  stranger = nullptr;
+  w.pass(200000);
+
+  // Nor with choosing a room. Otherwise what a user writes next is for everybody
+  string to_all = record(two, [&] { user.sendMessage(*user.room(), user.rtc.getCurrentTimeUnique(), 0, "C Lobby", tries, user.wait); });
+  CHECK(has(w.ask(user, "C Casa"), "Casa"));
+  restart();
+  w.pass(5000);
+  mast.in.push_back(to_all);
+  w.pass(15000);
+  CHECK(has(w.ask(user, "W"), "Uma in Casa"));
+
+  // Nor from the admin page, also for an admin without an account
+  Person boss(51, many);
+  stranger = &boss;
+  boss.meet(*board);
+  w.pass(200000);
+  CHECK(w.logIn(boss, "s3cret") == 3);
+  string in_again = record(many, [&] { boss.sendLogin(*boss.room(), "s3cret", boss.wait); });
+  string weak = record(many, [&] { boss.sendCommandData(*boss.room(), boss.rtc.getCurrentTimeUnique(), 0, TXT_TYPE_CLI_DATA, "set user.password old", boss.wait); });
+  CHECK(w.logIn(owner, "s3cret") == 3 && w.manage(owner, "get user.password") == "> old");
+  CHECK(w.manage(boss, "set user.password ourhouse") == "OK");
+  restart();
+  w.pass(5000);
+  for (const string& r : {in_again, weak}) {
+    mast.in.push_back(r);
+    w.pass(15000);
+  }
+  CHECK(w.logIn(owner, "s3cret") == 3 && w.manage(owner, "get user.password") == "> ourhouse");
+  CHECK(w.logIn(boss, "s3cret") == 3 && w.manage(boss, "set user.password ourhouse") == "OK");
+  // An admin's clock was years ahead. The owner has a way out at the radio itself
+  boss.sendCommandData(*boss.room(), 4000000000, 0, TXT_TYPE_CLI_DATA, "set user.password ourhouse", boss.wait);
+  w.pass(8000);
+  CHECK(board->prefs.managed == 4000000000);
+  restart();
+  w.pass(5000);
+  CHECK(w.logIn(boss, "s3cret") == 3 && w.manage(boss, "get name") == "");
+  CHECK(board->order("set user.password ourhouse") == "OK" && w.manage(boss, "get name") != "");
   stranger = nullptr;
   w.pass(200000);
 

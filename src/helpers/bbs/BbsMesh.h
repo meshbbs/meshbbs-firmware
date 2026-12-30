@@ -40,7 +40,7 @@ void bbs_greet(uint32_t len);
 uint32_t bbs_accounts();
 uint32_t bbs_account(uint32_t i, uint8_t* key);
 uint32_t bbs_account_of(uint8_t* key, uint32_t len);
-/// When they last changed something, by their own clock, or 0.
+/// When they last wrote something, by their own clock, or 0.
 uint32_t bbs_last_sent(const uint8_t* key);
 }
 
@@ -58,6 +58,7 @@ struct BbsPrefs {
   uint8_t save_minutes, low_save_minutes;
   uint16_t low_battery;
   char user_password[16];   // empty: nobody becomes a user by logging in
+  uint32_t managed;         // the date on the last command from the admin page
 };
 
 class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
@@ -78,7 +79,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     bool there;     // still has the room open, which the board doesn't know yet
     bool scoped;    // reach them within this region only
     TransportKey scope;
-    uint32_t last_message, last_request, used, minute, hour;
+    uint32_t last_message, last_request, managed, used, minute, hour;
   } _people[BBS_PEOPLE];
   uint8_t _count = 0, _matches[BBS_PEOPLE];
   uint32_t _uses = 0;
@@ -158,6 +159,9 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     // write the phone's time on messages, and radios their own on a login
     p->last_message = bbs_last_sent(id.pub_key);
     p->last_request = p->last_message > 600 ? p->last_message - 600 : 0;
+    // Admins don't need an account, so for commands there is one date for all. Only
+    // from now on, or an admin whose clock is a bit behind another's got no answers
+    p->managed = prefs.managed;
     return p;
   }
 
@@ -527,8 +531,13 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       if (_host && p.id.matches(*_host)) _home_acks[_next_home_ack++ % 4] = ack;
       deliver(p, createAck(ack), ACK_DELAY);
     } else if ((kind == TXT_TYPE_CLI_DATA || kind == TXT_TYPE_CLI_COMMAND) && p.role == ADMIN && !again) {
+      // Something recorded must not bring back an old password after a restart
+      if (when <= p.managed) return;
       uint8_t r[5 + 160] = {};
-      manage(text, (char*)r + 5, sizeof(r) - 5);
+      if (manage(text, (char*)r + 5, sizeof(r) - 5)) {
+        if (when > prefs.managed) prefs.managed = when;
+        savePrefs();
+      }
       if (!r[5]) return;
       uint32_t now = getRTCClock()->getCurrentTimeUnique();
       if (now == when) now++;
@@ -686,8 +695,20 @@ public:
   /** \returns  true if everybody can log in. Reading and writing still takes an admin's approval. */
   bool isOpen() const { return !prefs.guest_password[0]; }
 
-  /** \brief  What an admin can type in the app, or the owner on the radio itself. */
-  void manage(const char* c, char* reply, size_t most) {
+  /** \brief  For the owner at the radio itself, if an admin's clock was far ahead and now nobody's commands count. */
+  void forgive() {
+    const uint32_t LONG_AGO = 1790000000;   // a clock before September 2026 was never set
+    uint32_t now = getRTCClock()->getCurrentTime();
+    if (now < LONG_AGO || prefs.managed <= now) return;
+    prefs.managed = now - 1;   // a command of this very second is a new one
+    for (int i = 0; i < _count; i++) _people[i].managed = prefs.managed;
+  }
+
+  /**
+   * \brief  What an admin can type in the app, or the owner on the radio itself.
+   * \returns  true if it did something, and didn't only answer. Then savePrefs() has to follow.
+  */
+  bool manage(const char* c, char* reply, size_t most) {
     // Apps may put "xx|" in front, and want it back
     if (strlen(c) > 3 && c[2] == '|') {
       memcpy(reply, c, 3);
@@ -725,11 +746,15 @@ public:
       if (set(welcome, sizeof(welcome), c[11] ? c + 12 : "", reply, most)) {
         greet();
         saveWelcome();
+        changed = true;
       }
     } else if (strcmp(c, "get welcome") == 0) {
       snprintf(reply, most, "> %s", welcome);
     } else if (strncmp(c, "set owner.info", 14) == 0 && (c[14] == ' ' || !c[14])) {
-      if (set(owner_info, sizeof(owner_info), c[14] ? c + 15 : "", reply, most)) saveOwnerInfo();
+      if (set(owner_info, sizeof(owner_info), c[14] ? c + 15 : "", reply, most)) {
+        saveOwnerInfo();
+        changed = true;
+      }
     } else if (strcmp(c, "get owner.info") == 0) {
       snprintf(reply, most, "> %s", owner_info);
     } else if ((strncmp(c, "set save", 8) == 0 || strcmp(c, "get save") == 0) && !savesTogether()) {
@@ -750,6 +775,7 @@ public:
                prefs.low_battery / 1000, prefs.low_battery % 1000 / 10);
     } else if (strcmp(c, "advert") == 0) {
       advertise();
+      changed = true;
       snprintf(reply, most, "OK - Advert sent");
     } else if (strcmp(c, "ver") == 0) {
       snprintf(reply, most, "MeshBBS");
@@ -764,7 +790,7 @@ public:
     } else {
       snprintf(reply, most, "Unknown command. For a list: help");
     }
-    if (changed) savePrefs();
+    return changed;
   }
 
   /** \brief  True while something still has to be done, so not a good time to sleep. */

@@ -25,7 +25,7 @@ public:
   typedef bool (*ScopeFor)(mesh::Packet* asked, TransportKey& scope);
 
 private:
-  static const uint8_t VERSION = 4;
+  static const uint8_t VERSION = 5;
   static constexpr const char* FILE_NAME = "/bbs_prefs";
   static constexpr const char* WELCOME_NAME = "/bbs_welcome";
   static constexpr const char* OWNER_NAME = "/bbs_owner";
@@ -90,7 +90,7 @@ private:
     // Versions 1 and 2 had the names and passwords only, or saved by other rules
     size_t least = offsetof(BbsPrefs, save_minutes);
     if (f.read(head, 2) == 2 && head[0] >= 1 && head[0] <= VERSION) {
-      size_t size = head[0] < 3 ? least : head[0] < 4 ? offsetof(BbsPrefs, user_password) : sizeof(p);
+      size_t size = head[0] < 3 ? least : head[0] < 4 ? offsetof(BbsPrefs, user_password) : head[0] < 5 ? offsetof(BbsPrefs, managed) : sizeof(p);
       if (f.read((uint8_t*)&p, size) != (int)size) p = prefs;
       else _shared.setGuestOn(head[1] == 1);
       prefs = p;
@@ -237,7 +237,10 @@ public:
     } else if (strcmp(c, "heard") == 0) {
       _heard.print(reply, most, millis());
     } else {
-      manage(c, reply, most);
+      if (manage(c, reply, most)) {
+        forgive();
+        savePrefs();
+      }
       // With its first password the board has an owner, and can start
       if (open_door && prefs.password[0] && !isOn()) command("on", reply, most);
     }
