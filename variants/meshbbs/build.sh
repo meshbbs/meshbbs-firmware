@@ -2,6 +2,7 @@
 # variants/meshbbs/build.sh <folder of the board> [environment...]
 #
 # Needs PlatformIO (pio), Rust, and `rustup target add thumbv7em-none-eabihf`.
+# The files end up in out/, as meshcore-1.19.0-meshbbs-1-<radio>.uf2 and .zip: see version.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 BOARD=${1:-../meshbbs-nano/board}
@@ -17,10 +18,17 @@ library() {
 }
 library chip medium,flash
 library files ""
-# First everything, which makes the .zip for updates over Bluetooth, then the .uf2
-for e in "$@"; do pio run -e "$e" && pio run -t create_uf2 -e "$e"; done
+. variants/meshbbs/version.sh
+mkdir -p out
 for e in "$@"; do
-  # What is left for everything that asks for memory while running
+  case $e in *repeater*) version_flags "$BOARD" ;; *) version_flags ;; esac
+  # First everything, which makes the .zip for updates over Bluetooth, then the .uf2
+  pio run -e "$e"
+  pio run -t create_uf2 -e "$e"
+  radio=$(echo "${e#meshbbs_}" | tr _ -)
+  for kind in uf2 zip; do cp ".pio/build/$e/firmware.$kind" "out/meshcore-$NAME-$radio.$kind"; done
+  # What is left for everything that asks for memory while running. Not later: the
+  # next one may have other flags, and then PlatformIO throws all of this away
   python3 - ".pio/build/$e/firmware.elf" "$e" <<'PY'
 import sys
 from elftools.elf.elffile import ELFFile

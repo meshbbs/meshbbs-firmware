@@ -52,18 +52,8 @@ jobs:
       # MeshCore's own version of the same firmware must keep building too
       - run: pio run -e Xiao_nrf52_repeater
       - run: variants/meshbbs/build.sh .board/board
-      - run: |
-          mkdir out
-          # .uf2 for USB, .zip for updates over Bluetooth
-          for radio in xiao_nrf52 sensecap_solar; do
-            for kind in uf2 zip; do
-              cp .pio/build/meshbbs_repeater_$radio/firmware.$kind out/meshbbs-repeater-$radio.$kind
-            done
-          done
-          for kind in uf2 zip; do
-            cp .pio/build/meshbbs_companion_wio_l1/firmware.$kind out/meshbbs-companion-wio-l1.$kind
-          done
-          ls -l out
+      # .uf2 for USB, .zip for updates over Bluetooth
+      - run: ls -l out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: firmware
