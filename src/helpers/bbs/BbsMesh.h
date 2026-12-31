@@ -66,6 +66,11 @@ uint32_t bbs_last_sent(const uint8_t* key);
 void bbs_forgive(uint32_t now);
 }
 
+#ifdef FIRMWARE_VERSION   // our build script sets it
+  #define BBS_VERSION  FIRMWARE_VERSION
+#else
+  #define BBS_VERSION  "MeshBBS"
+#endif
 #ifndef BBS_OVERHEARD
   #define BBS_OVERHEARD  12 // private messages between others that wait for a receipt
 #endif
@@ -88,7 +93,7 @@ struct BbsPrefs {
 
 class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   static const uint8_t NO_PATH = 0xFF, FRAME = 176, FRAMES = 6;
-  static const uint8_t LOGIN_OK = 0, GET_STATUS = 1, KEEP_ALIVE = 2;   // see simple_room_server
+  static const uint8_t LOGIN_OK = 0, GET_STATUS = 1, KEEP_ALIVE = 2, GET_OWNER = 7;   // see simple_room_server, simple_repeater
   // An app asks the board: see meshbbs-nano's docs/SYNC.md. More than that doesn't fit in
   // the frame from the other radio to its phone
   static const uint8_t ASK_BOARD = 0x42, ANSWER = 156, ANSWER_BY_FLOOD = 96;
@@ -690,6 +695,13 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
         Stats s = stats();
         memcpy(r + 4, &s, sizeof(s));
         answer(p, pkt, r, sizeof(r));
+      } else if (data[4] == GET_OWNER) {
+        // Who runs this board, for anybody who got in, also without an account: they should
+        // know who can read what they write. As a repeater answers it
+        char r[4 + 24 + sizeof(prefs.name) + sizeof(owner_info)];
+        memcpy(r, &when, 4);
+        snprintf(r + 4, sizeof(r) - 4, "%.23s\n%s\n%s", BBS_VERSION, prefs.name, owner_info);
+        answer(p, pkt, (const uint8_t*)r, 4 + strlen(r + 4));
       } else if (data[4] == KEEP_ALIVE) {
         p.there = true;
         if (!pkt->isRouteDirect() || p.path_len == NO_PATH) return;

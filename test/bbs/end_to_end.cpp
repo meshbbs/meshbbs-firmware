@@ -392,6 +392,11 @@ static void aDay(World& w, SharedRadio& radio, BoardPtr& board, Person& owner, P
   CHECK(has(w.manage(owner, "clock"), "Unknown command"));
   CHECK(w.ask(guest, ".AD") == "Available cmds: M, R, D, PING, MESH. Type H cmd to learn more, like H M");
   uint32_t tag;
+  // Anybody who got in can ask who runs the board, without an account
+  guest.status.clear();
+  guest.sendRequest(*guest.room(), 7, tag, guest.wait);
+  w.pass(5000);
+  CHECK(guest.status.size() > 4 && memcmp(guest.status.data(), &tag, 4) == 0 && has(guest.status, "\nOlive|olive@example.org"));
   owner.sendRequest(*owner.room(), 1, tag, owner.wait);
   w.pass(8000);
   CHECK(owner.status.size() >= 60 && (uint8_t)owner.status[4] == (3900 & 255));
@@ -1376,8 +1381,11 @@ static void letters(bool neighbours) {
   off(anna, two);
   CHECK(!write(bob, anna, "Call me"));
   // To whom, how many seconds ago the first try was, and the receipts
-  auto did_you_hear = [&](int seconds) { return string{10, (char)200, 1, (char)seconds, 0, (char)(numbers.size() / 4)} + numbers; };
-  string question = did_you_hear(100);
+  auto did_you_hear = [&](int seconds, const string& text) {
+    char tries = numbers.size() / 4;
+    return string{10, (char)200, 1, (char)seconds, 0, tries, (char)(4 + (5 + text.size() + 15) / 16 * 16), tries} + numbers;
+  };
+  string question = did_you_hear(100, "Call me");
   uint32_t receipt;
   memcpy(&receipt, numbers.data(), 4);
   w.pass(20000);
@@ -1393,8 +1401,8 @@ static void letters(bool neighbours) {
   w.pass(20000);
   mast.deaf = false;
   numbers = string((const char*)&bob.ack, 4);
-  CHECK(his.ask(did_you_hear(20))[1] == 7 && queue(his).size() == 4);
-  CHECK(his.ask(string{10, (char)200, 9, 1, 0, 1, 1, 2, 3, 4})[1] == 4);
+  CHECK(his.ask(did_you_hear(20, "The board is asleep"))[1] == 7 && queue(his).size() == 4);
+  CHECK(his.ask(string{10, (char)200, 9, 1, 0, 1, 20, 1, 1, 2, 3, 4})[1] == 4);
   // Nor does the way of the receipt matter, now that everybody knows its number
   two.deaf = false;
   w.pass(5 * 3600000);
@@ -1418,7 +1426,7 @@ static void letters(bool neighbours) {
   CHECK(queue(his).size() <= 20);
   // A real one still gets through, because his app says that it is one
   CHECK(!write(bob, anna, "This one is real"));
-  CHECK(his.ask(did_you_hear(100))[1] == 0);
+  CHECK(his.ask(did_you_hear(100, "This one is real"))[1] == 0);
   two.deaf = false;
   anna.got.clear();
   uint32_t aired = mast.aired;
