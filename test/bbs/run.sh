@@ -26,7 +26,8 @@ wait
 # MeshCore keeps its packets forever, which is fine
 export ASAN_OPTIONS=detect_leaks=0
 for t in chip:repeater chip:mailbox chip:letters chip:neighbours chip:behind chip:crowd chip:ways chip:regions chip:samebyte files:handheld files:far files:region files:menu; do
-  { "$OUT/run-${t%:*}" "${t#*:}" > "$OUT/$t.txt" 2>&1 || touch "$OUT/failed"; } &
+  # The time at once, so that whoever stops this can see which ones were still running
+  { start=$(date +%s); "$OUT/run-${t%:*}" "${t#*:}" > "$OUT/$t.txt" 2>&1 || touch "$OUT/failed"; echo "$t took $(($(date +%s) - start)) s"; } &
 done
 wait
 cat "$OUT"/*.txt
