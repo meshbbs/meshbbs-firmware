@@ -98,7 +98,7 @@ public:
       return otherSends() || _all.start(*this);
     }
 
-    bool isSendComplete() override { return _at_home || (_all._sending == this && _all._chip.isSendComplete()); }
+    bool isSendComplete() override { return _at_home || (_all._sending == this && _all.isDone()); }
 
     // Also called when it took too long. If the host was still waiting for its
     // turn, the guest is stuck and has to stop. Never the other way round.
@@ -118,7 +118,7 @@ public:
       _all._chip.loop();
       // Switched off in the middle of sending: let it finish
       Port& guest = _all.guest;
-      if (!_all._guest_on && _all._sending == &guest && _all._chip.isSendComplete()) guest.onSendFinished();
+      if (!_all._guest_on && _all._sending == &guest && _all.isDone()) guest.onSendFinished();
     }
     void triggerNoiseFloorCalibrate(int threshold) override { if (isHost() && !_all._sending) _all._chip.triggerNoiseFloorCalibrate(threshold); }
     void setCADEnabled(bool enable) override { if (isHost() && !_all._sending) _all._chip.setCADEnabled(enable); }
@@ -135,23 +135,28 @@ private:
   mesh::Radio& _chip;
   Port* _sending = nullptr;
   uint8_t _sent_len = 0;
-  bool _guest_on = false, _host_hears;
+  bool _guest_on = false, _host_hears, _done = false;
+
+  // Real chips say this only once
+  bool isDone() { return _done = _done || _chip.isSendComplete(); }
 
   bool start(Port& p) {
     if (!_chip.startSendRaw(p._held, p._held_len)) return false;
     _sending = &p;
+    _done = false;
     _sent_len = p._held_len;
     return true;
   }
 
   void finish(Port& p) {
     Port& other = &p == &host ? guest : host;
-    bool sent = _chip.isSendComplete();
+    bool sent = isDone();
     _chip.onSendFinished();
     _sending = nullptr;
     p._held_len = 0;
-    // As loud as it gets: they are the same radio
-    if (sent && (&other == &guest ? _guest_on : _host_hears)) other.hear(p._held, _sent_len, 12, -30);
+    // As loud as it gets: they are the same radio. What a repeater passes on, the guest has
+    // heard before
+    if (sent && _host_hears && (&other == &host || _guest_on)) other.hear(p._held, _sent_len, 12, -30);
     if (other._held_len > 0) start(other);
   }
 
@@ -159,7 +164,7 @@ public:
   Port host, guest;
 
   /**
-   * \param host_hears  whether the host should hear the guest. Right for a
+   * \param host_hears  whether the two should hear each other. Right for a
    *    companion. A repeater would only repeat it, from the same antenna.
   */
   SharedRadio(mesh::Radio& chip, bool host_hears) : _chip(chip), _host_hears(host_hears), host(*this), guest(*this) { }

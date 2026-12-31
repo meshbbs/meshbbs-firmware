@@ -72,7 +72,11 @@ void bbs_forgive(uint32_t now);
   #define BBS_VERSION  "MeshBBS"
 #endif
 #ifndef BBS_OVERHEARD
-  #define BBS_OVERHEARD  12 // private messages between others that wait for a receipt
+  #ifdef BBS_FILES          // a phone's radio has less memory, and isn't on a mast
+    #define BBS_OVERHEARD  8
+  #else
+    #define BBS_OVERHEARD  12 // private messages between others that wait for a receipt
+  #endif
 #endif
 #ifndef BBS_PEOPLE
   #define BBS_PEOPLE  24    // logged in at the same time
@@ -143,11 +147,15 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // the board keeps it and tries again later. It's locked, so nobody can read it here
   static const uint32_t WAIT_FOR_RECEIPT = 15000;
   static const uint8_t AS_IT_IS = 0x7F;   // see say()
-  struct Overheard { uint8_t len, data[MAX_PACKET_PAYLOAD]; bool confirmed; uint32_t receipt, first, last; } _overheard[BBS_OVERHEARD] = {};
+  // How it came belongs to it, for a radio that nobody here knows a way to
+  struct Overheard { uint8_t len, data[MAX_PACKET_PAYLOAD], header, path_len, path[MAX_PATH_SIZE]; bool confirmed; uint16_t codes[2]; uint32_t receipt, first; } _overheard[BBS_OVERHEARD] = {};
+  // When there was a private message for anybody else, whose receipt this radio may hear too
+  uint32_t _other = 0;
   // The one that this radio sent again, and what to tell the board when it's confirmed
   struct { uint8_t to, from; uint32_t receipts[4], token, when; } _again = {};
-  // Receipts come over other ways too, and count once
-  uint32_t _heard_receipts[8] = {};
+  // Receipts come over other ways too, and count once. But whoever gets the same packet again
+  // much later confirms it with the same number
+  struct { uint32_t number, when; } _heard_receipts[8] = {};
   uint8_t _next_receipt = 0;
 
   bool _knock = false;   // a message came that the board doesn't know about
@@ -297,69 +305,104 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     answer(*p, _question.flood, _question.path, _question.path_len, r, 4 + n);
   }
 
-  // Of several tries of the same message only the first block is different. The first one
-  // stays, because whoever makes up another has to hear it before
+  // Every packet has a place of its own, also if it looks like another try of the same message.
+  // It could be another message, and the board knows what to do with it
   void overhear(mesh::Packet* pkt) {
     uint8_t n = pkt->payload_len;
     const uint8_t* p = pkt->payload;
-    if (n < 4 + 16 || n > MAX_PACKET_PAYLOAD || (n - 4) % 16 != 0 || _seen.wasSeen(pkt) || !bbs_between(p[0], p[1])) return;
-    _seen.markSeen(pkt);   // it comes over other ways too, and this is not for us
+    if (_seen.wasSeen(pkt)) return;
     Overheard* to = nullptr;
-    for (Overheard& o : _overheard) {
-      if (o.len == n && n > 20 && memcmp(o.data, p, 2) == 0 && memcmp(o.data + 20, p + 20, n - 20) == 0) {
-        o.last = _ms;
-        return;
-      }
+    if (n >= 4 + 16 && n <= MAX_PACKET_PAYLOAD && (n - 4) % 16 == 0 && bbs_between(p[0], p[1])) {
+      for (Overheard& o : _overheard) if (!to && !o.len) to = &o;
     }
-    for (Overheard& o : _overheard) if (!to && !o.len) to = &o;
-    if (!to) return;   // too much at once
+    // Not for people here, or too much at once
+    if (!to) return somethingElse();
+    _seen.markSeen(pkt);   // it comes over other ways too, and this is not for us
     to->len = n;
     memcpy(to->data, p, n);
+    to->header = pkt->header;
+    memcpy(to->codes, pkt->transport_codes, 4);
+    to->path_len = mesh::Packet::copyPath(to->path, pkt->path, pkt->path_len);
     to->confirmed = false;
     to->receipt = 0;
-    to->first = to->last = _ms;
+    to->first = _ms;
+  }
+  void somethingElse() { _other = (uint32_t)_ms | 1; }
+  bool isRecent(uint32_t when) const { return when && (uint32_t)_ms - when < WAIT_FOR_RECEIPT; }
+
+  // Somebody whose key begins like the board's own would never get anything otherwise
+  bool isForBoard(mesh::Packet* pkt) {
+    const uint8_t* p = pkt->payload;
+    if (pkt->payload_len < 20 || !bbs_between(p[0], p[1])) return true;
+    uint8_t data[MAX_PACKET_PAYLOAD];
+    for (int i = searchPeersByHash(p + 1) - 1; i >= 0; i--) {
+      if (mesh::Utils::MACThenDecrypt(secretOf(_people[_matches[i]]), data, p + 2, pkt->payload_len - 2) > 0) return true;
+    }
+    return false;
   }
 
   // The number is readable in a receipt, but not for which message it is. By flood it is
-  // locked in a packet that says the way, and that one says between whom
+  // locked in a packet that says the way, and that one says between whom. So it only counts
+  // if there is just one message that it can be for: better sent once more than lost
   void confirmed(mesh::Packet* pkt) {
     const uint8_t* p = pkt->payload;
-    bool way = pkt->getPayloadType() == PAYLOAD_TYPE_PATH;
-    if (pkt->payload_len < 4 || pkt->getPayloadType() == PAYLOAD_TYPE_MULTIPART) return;
+    uint8_t n = pkt->payload_len, type = pkt->getPayloadType();
+    bool way = type == PAYLOAD_TYPE_PATH;
+    if (!way && type != PAYLOAD_TYPE_ACK && type != PAYLOAD_TYPE_MULTIPART) return;
+    // Some radios send it twice, the first time like this
+    if (type == PAYLOAD_TYPE_MULTIPART) {
+      if (n < 5 || (p[0] & 0x0F) != PAYLOAD_TYPE_ACK) return;
+      p++;
+      n--;
+    }
+    // Five bytes are from a room, for an app that is still there. And a way that comes
+    // directly is what the other one answers to a receipt
+    if (n < 4 || (way ? n < 6 || !pkt->isRouteFlood() : n == 5)) return;
     uint32_t receipt;
-    memcpy(&receipt, p, 4);
-    if (_again.token && _ms - _again.when < WAIT_FOR_RECEIPT && (way ? p[0] == _again.from && p[1] == _again.to : !_again.receipts[0] || among(_again.receipts, p))) {
-      uint32_t done = _again.token;
-      _again.token = 0;
-      received((const uint8_t*)&done);
-      return;
-    }
-    if (!way) {
-      if (among(_acks, p)) return;   // for the board itself
-      for (uint32_t r : _heard_receipts) if (r == receipt) return;
-      _heard_receipts[_next_receipt++ % 8] = receipt;
-    }
-    Overheard* latest = nullptr;
-    int open = 0;
+    memcpy(&receipt, way ? p + 2 : p, 4);
+    bool had = false, again = _again.token && isRecent(_again.when);
+    for (auto& r : _heard_receipts) had |= r.number == receipt && isRecent(r.when);
+    // Also those for the board itself: they come more than once too
+    if (!had) _heard_receipts[_next_receipt++ % 8] = {receipt, (uint32_t)_ms | 1};
+    if (!way && among(_acks, p)) return;
+    if (!way && among(_again.receipts, p)) return again ? confirmedAgain() : (void)0;
+    if (had) return;
+    again = again && (way ? p[0] == _again.from && p[1] == _again.to : !_again.receipts[0]);
+    int open = again + (!way && isRecent(_other));
+    Overheard* one = nullptr;
     for (Overheard& o : _overheard) {
       if (!o.len || o.confirmed || (way && (p[0] != o.data[1] || p[1] != o.data[0]))) continue;
       open++;
-      if (!latest || (int32_t)(o.last - latest->last) > 0) latest = &o;
+      one = &o;
     }
-    if (!latest) return;
-    latest->confirmed = true;
-    if (!way && open == 1) latest->receipt = receipt;
+    if (open != 1) return;
+    if (again) return confirmedAgain();
+    if (!one) return;
+    one->confirmed = true;
+    if (!way) one->receipt = receipt;
+  }
+  void confirmedAgain() {
+    uint32_t done = _again.token;
+    _again.token = 0;
+    received((const uint8_t*)&done);
   }
 
   // One that waited long enough, or all from the person whose app asks about them
   bool __attribute__((noinline)) handOver(const Person* asks) {
     for (Overheard& o : _overheard) {
-      if (!o.len || (asks ? !asks->id.isHashMatch(o.data + 1) : (uint32_t)_ms - o.last < WAIT_FOR_RECEIPT)) continue;
-      memcpy(bbs_input(), &o.receipt, 4);
-      memcpy(bbs_input() + 4, o.data, o.len);
-      uint8_t n = o.len;
+      if (!o.len || (asks ? !asks->id.isHashMatch(o.data + 1) : (uint32_t)_ms - o.first < WAIT_FOR_RECEIPT)) continue;
+      uint8_t* in = bbs_input();
+      uint8_t path = (o.path_len & 63) * ((o.path_len >> 6) + 1), n = o.len;
+      memcpy(in, &o.receipt, 4);
+      // See asItCame()
+      in[4] = 6 + path;
+      in[5] = o.header;
+      in[6] = o.path_len;
+      memcpy(in + 7, o.codes, 4);
+      memcpy(in + 11, o.path, path);
+      memcpy(in + 11 + path, o.data, n);
       o.len = 0;
-      bbs_overheard(4 + n, (o.confirmed ? 1 : 0) | ((uint32_t)_ms - o.first) / 1000 << 8, _ms, getRTCClock()->getCurrentTime());
+      bbs_overheard(11 + path + n, (o.confirmed ? 1 : 0) | ((uint32_t)_ms - o.first) / 1000 << 8, _ms, getRTCClock()->getCurrentTime());
       if (!asks) return true;
     }
     return false;
@@ -447,23 +490,64 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   void sayAgain(Person* to) {
     uint32_t id;
     memcpy(&id, _command + 3, 4);
-    uint32_t n = to ? bbs_locked(id) : 0;
-    mesh::Packet* pkt = n > 16 && n - 16 <= MAX_PACKET_PAYLOAD ? obtainNewPacket() : nullptr;
+    size_t n = to ? bbs_locked(id) : 0;
+    const uint8_t* out = bbs_output();
+    size_t at = n > 17 ? 17 + out[16] : n;
+    mesh::Packet* pkt = n > at && n - at <= MAX_PACKET_PAYLOAD ? obtainNewPacket() : nullptr;
     if (!pkt) {
       uint8_t failed[2] = {1, 2};
       tell(failed, 2);
       return;
     }
     pkt->header = PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT;
-    pkt->payload_len = n - 16;
-    memcpy(pkt->payload, bbs_output() + 16, n - 16);
-    memcpy(_again.receipts, bbs_output(), 16);
+    pkt->payload_len = n - at;
+    memcpy(pkt->payload, out + at, n - at);
+    memcpy(_again.receipts, out, 16);
     // For the board, which only wants to hear one number
     do getRNG()->random((uint8_t*)&_again.token, 4); while (!_again.token);
     _again.to = pkt->payload[0];
     _again.from = pkt->payload[1];
-    _again.when = _ms;
-    sent(*to, pkt, _again.token);
+    _again.when = (uint32_t)_ms | 1;
+    bool known = to->path_len != NO_PATH;
+    int flood = known && !(_command[2] & 1) ? -1 : asItCame(pkt, out + 17, out[16]);
+    // Without any way it may still be near enough
+    if (flood < 0) sendDirect(pkt, to->path, known ? to->path_len : 0, 0);
+    sent(pkt, _again.token, flood > 0);
+  }
+
+  // A radio that gets this by flood tells the sender which way it came, and the sender uses
+  // that from then on. So a flood must not begin here: it goes on where it was, as if the
+  // repeater in this radio had passed it on just now. And what came directly goes on directly
+  // Layout: header, length of the path, transport codes (4), path
+  // \returns  1 by flood, 0 directly, and -1 if it isn't on its way, because there is none
+  int asItCame(mesh::Packet* pkt, const uint8_t* way, uint8_t len) {
+    if (len < 6 || !mesh::Packet::isValidPathLen(way[1])) return -1;
+    uint8_t size = (way[1] >> 6) + 1, count = way[1] & 63, route = way[0] & PH_ROUTE_MASK;
+    const uint8_t* path = way + 6;
+    if (len != 6 + size * count) return -1;
+    if (route == ROUTE_TYPE_DIRECT || route == ROUTE_TYPE_TRANSPORT_DIRECT) {
+      // The first one that could be this repeater, as MeshCore sees it
+      uint8_t from = 0;
+      for (uint8_t i = 0; relay && !from && i < count; i++) if (relay->isHashMatch(path + i * size, size)) from = i + 1;
+      sendDirect(pkt, path + from * size, (way[1] & 0xC0) | (count - from), 0);
+      return 0;
+    }
+    if (!relay || count == 63 || (count + 1) * size > MAX_PATH_SIZE) return -1;
+    pkt->path_len = mesh::Packet::copyPath(pkt->path, path, way[1]);
+    relay->copyHashTo(pkt->path + count * size, size);
+    pkt->setPathHashCount(count + 1);
+    // In the same region, if the repeater here knows it, or else in its usual one
+    pkt->header |= route;
+    memcpy(pkt->transport_codes, way + 2, 4);
+    TransportKey scope;
+    bool scoped = scopeFor(pkt, scope);
+    uint16_t code = scoped ? scope.calcTransportCode(pkt) : 0;
+    pkt->header = (pkt->header & ~PH_ROUTE_MASK) | (scoped ? ROUTE_TYPE_TRANSPORT_FLOOD : ROUTE_TYPE_FLOOD);
+    pkt->transport_codes[0] = code;
+    pkt->transport_codes[1] = 0;
+    _seen.markSeen(pkt);
+    sendPacket(pkt, 1, 0);
+    return 1;
   }
 
   // Command layout: 2, type, attempt, time (4), key prefix (6), text. Somebody's
@@ -474,7 +558,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     uint8_t start = again ? 12 : post ? 17 : 13;
     Person* to = n > start ? find(_command + 7, 6) : nullptr;
     // Somebody with an account for whom there was no more space here
-    uint8_t key[PUB_KEY_SIZE];
+    uint8_t key[PUB_KEY_SIZE] = {};
     memcpy(key, _command + 7, 6);
     if (!to && n > start && bbs_account_of(key, 6)) to = remember(key);
     if (again) return sayAgain(to);
@@ -492,18 +576,19 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
     }
     uint32_t ack;
     mesh::Utils::sha256((uint8_t*)&ack, 4, d, 9 + text, to->id.pub_key, PUB_KEY_SIZE);
-    sent(*to, pkt, ack);
+    bool flood = to->path_len == NO_PATH;
+    deliver(*to, pkt, 0);
+    sent(pkt, ack, flood);
   }
 
-  void sent(Person& to, mesh::Packet* pkt, uint32_t ack) {
+  // It's in the queue of the radio now
+  void sent(const mesh::Packet* pkt, uint32_t ack, bool flood) {
     _acks[_next_ack++ % 4] = ack;
     uint32_t air = _radio->getEstAirtimeFor(pkt->getRawLength());
-    bool flood = to.path_len == NO_PATH;
-    uint32_t wait = flood ? 500 + 16 * air : 500 + (6 * air + 250) * ((to.path_len & 63) + 1);
+    uint32_t wait = flood ? 500 + 16 * air : 500 + (6 * air + 250) * (pkt->getPathHashCount() + 1);
     uint8_t f[10] = {6, flood};
     memcpy(f + 2, &ack, 4);
     memcpy(f + 6, &wait, 4);
-    deliver(to, pkt, 0);
     _replies++;
     tell(f, sizeof(f));
   }
@@ -563,7 +648,7 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
   // with it, so don't spend power on it twice, least of all on signatures.
   mesh::DispatcherAction onRecvPacket(mesh::Packet* pkt) override {
     bool mine = false;
-    if (pkt->getPayloadType() == PAYLOAD_TYPE_ACK || pkt->getPayloadType() == PAYLOAD_TYPE_PATH) confirmed(pkt);
+    confirmed(pkt);
     switch (pkt->getPayloadType()) {
       case PAYLOAD_TYPE_ACK:
       case PAYLOAD_TYPE_MULTIPART:
@@ -574,7 +659,10 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       case PAYLOAD_TYPE_TXT_MSG:
       case PAYLOAD_TYPE_ANON_REQ:
         mine = pkt->payload_len > 0 && self_id.isHashMatch(pkt->payload);
-        if (!mine && pkt->getPayloadType() == PAYLOAD_TYPE_TXT_MSG) overhear(pkt);
+        if (pkt->getPayloadType() != PAYLOAD_TYPE_TXT_MSG) break;
+        mine = mine && isForBoard(pkt);
+        if (mine) somethingElse();   // the board's receipt for it comes back over other repeaters
+        else overhear(pkt);
         break;
       case PAYLOAD_TYPE_GRP_TXT: {
         mesh::GroupChannel c;
@@ -698,10 +786,14 @@ class BbsMesh : public mesh::Mesh, public SharedRadio::Home {
       } else if (data[4] == GET_OWNER) {
         // Who runs this board, for anybody who got in, also without an account: they should
         // know who can read what they write. As a repeater answers it
-        char r[4 + 24 + sizeof(prefs.name) + sizeof(owner_info)];
+        // What doesn't fit in the frame from the other radio to its phone is cut off, and by
+        // flood the way needs some of the space too
+        char r[4 + ANSWER + 1];
+        size_t most = sizeof(r) - 4;
+        if (pkt->isRouteFlood() && pkt->getPathByteLen() > 0) most -= pkt->getPathByteLen();
         memcpy(r, &when, 4);
-        snprintf(r + 4, sizeof(r) - 4, "%.23s\n%s\n%s", BBS_VERSION, prefs.name, owner_info);
-        answer(p, pkt, (const uint8_t*)r, 4 + strlen(r + 4));
+        snprintf(r + 4, most, "%.23s\n%s\n%s", BBS_VERSION, prefs.name, owner_info);
+        answer(p, pkt, (const uint8_t*)r, 4 + mesh::validUtf8PrefixLength(r + 4, most - 1));
       } else if (data[4] == KEEP_ALIVE) {
         p.there = true;
         if (!pkt->isRouteDirect() || p.path_len == NO_PATH) return;
@@ -990,6 +1082,8 @@ public:
   BbsPrefs prefs = {};
   char welcome[101] = {};   // for newcomers. Empty: the usual words
   char owner_info[120] = {};   // as the app sends it, with | between lines
+  // The repeater in the same radio, if it passes on packets
+  const mesh::Identity* relay = nullptr;
 
   BbsMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::PacketManager& mgr, mesh::MeshTables& tables)
     : mesh::Mesh(radio, ms, rng, rtc, mgr, tables), _seen(tables), _board(board) { }
@@ -1139,6 +1233,10 @@ public:
   /** \brief  True while something still has to be done, so not a good time to sleep. */
   bool hasPendingWork() const {
     for (const Overheard& o : _overheard) if (o.len) return true;
+    return isBusy();
+  }
+  /** \brief  The same, but not if it only waits for a receipt. That leaves time for the chip. */
+  bool isBusy() const {
     return _question.waiting || _log_wanted >= 0 || _channel.waiting || _forgive || _command_len > 0 || _knock || _news_count > 0 || _msg_count > 0 || _mgr->getOutboundTotal() > 0;
   }
 

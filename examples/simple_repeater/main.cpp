@@ -205,6 +205,7 @@ void loop() {
 
   the_mesh.loop();
 #ifdef WITH_BBS
+  bbs.relay = the_mesh.getNodePrefs()->disable_fwd ? nullptr : &the_mesh.self_id;
   bbs.loop(the_mesh.getNodePrefs()->bw, the_mesh.getNodePrefs()->sf);
 #endif
   sensors.loop();

@@ -216,10 +216,10 @@ public:
       bbs_chip.tidied = millis() - from;
     }
 #endif
-    if (!BbsMesh::hasPendingWork()) sweep();
-    if (!BbsMesh::hasPendingWork()) _store.rest();
+    if (!BbsMesh::isBusy()) sweep();
+    if (!BbsMesh::isBusy()) _store.rest();
     saveInTime();
-    if (millis() - _checked < 60000 || hasPendingWork()) return;
+    if (millis() - _checked < 60000 || _tidy || _sweeping || BbsMesh::isBusy()) return;
     _checked = millis();
     // Tidying up takes a moment, and only happens once in a long while
     if ((_store.untidy() || !bbs_alive()) && !open()) turn(_works = false);
