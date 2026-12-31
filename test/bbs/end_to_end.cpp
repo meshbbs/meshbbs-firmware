@@ -1425,7 +1425,7 @@ static void letters(bool neighbours) {
   hers.ask(string{11, 1} + number(id));
   waits = queue(his);
   CHECK(queue(hers).empty() && waits.size() == 1 && waits[0].id == id && waits[0].state == 4);
-  his.ask(string{11, 1} + number(id));
+  his.ask(string{14, 1} + number(id));
   CHECK(queue(his).empty());
 
   // His app had no receipt, and asks
@@ -1461,7 +1461,7 @@ static void letters(bool neighbours) {
   waits = queue(hers);
   CHECK(waits.size() == 1 && waits[0].state == 3);
   hers.ask(string{11, 1} + number(waits.empty() ? 0 : waits[0].id));
-  his.ask(string{11, 1} + number(waits.empty() ? 0 : waits[0].id));
+  his.ask(string{14, 1} + number(waits.empty() ? 0 : waits[0].id));
   CHECK(queue(his).empty());
 
   // The first message from somebody whom her radio doesn't know: it hears it, can't open it,
@@ -1493,7 +1493,7 @@ static void letters(bool neighbours) {
   for (const Entry& e : queue(hers)) hers.ask(string{11, 1} + number(e.id));
   waits = queue(his);
   CHECK(!waits.empty() && std::all_of(waits.begin(), waits.end(), [](const Entry& e) { return e.state == 4; }));
-  for (const Entry& e : waits) his.ask(string{11, 1} + number(e.id));
+  for (const Entry& e : waits) his.ask(string{14, 1} + number(e.id));
   CHECK(queue(his).empty());
 
   // Somebody makes up packets that look as if they were from Bob, to fill up the board
