@@ -1423,7 +1423,10 @@ static void letters(bool neighbours) {
   // Bob can't take it away from her. She can, and then he knows that she has it
   CHECK(his.ask(string{11, 1} + number(id))[1] == 0 && queue(hers).size() == 1);
   hers.ask(string{11, 1} + number(id));
-  CHECK(queue(hers).empty() && queue(his).empty());
+  waits = queue(his);
+  CHECK(queue(hers).empty() && waits.size() == 1 && waits[0].id == id && waits[0].state == 4);
+  his.ask(string{11, 1} + number(id));
+  CHECK(queue(his).empty());
 
   // His app had no receipt, and asks
   off(anna, two);
@@ -1458,6 +1461,40 @@ static void letters(bool neighbours) {
   waits = queue(hers);
   CHECK(waits.size() == 1 && waits[0].state == 3);
   hers.ask(string{11, 1} + number(waits.empty() ? 0 : waits[0].id));
+  his.ask(string{11, 1} + number(waits.empty() ? 0 : waits[0].id));
+  CHECK(queue(his).empty());
+
+  // The first message from somebody whom her radio doesn't know: it hears it, can't open it,
+  // and ignores it from then on, also from the board
+  CHECK(anna.removeContact(*contact(anna, bob)));
+  uint32_t date = bob.rtc.getCurrentTimeUnique();
+  for (int i = 0; i < 4; i++) {
+    CHECK(bob.sendMessage(*contact(bob, anna), date, i, "Hello, we have never met", bob.ack, bob.wait) != MSG_SEND_FAILED);
+    w.pass(6000);
+  }
+  w.pass(20000);
+  waits = queue(hers);
+  CHECK(!waits.empty());
+  // Her app gets his key, adds him, and asks for it
+  string radios = hers.ask({13, 0});
+  CHECK(radios[1] == 1 && radios.compare(2, 32, string((const char*)bob.self_id.pub_key, 32)) == 0);
+  contact(anna, bob);
+  string wanted = {2, (char)200, 8, 0, (char)waits.size()};
+  for (const Entry& e : waits) wanted += string((const char*)&e.id, 4);
+  hers.ask(wanted);
+  w.pass(120000);
+  CHECK(times(anna, "Hello, we have never met") == 0);
+  // So his app sends a new try. That gets through at once
+  waits = queue(his);
+  CHECK(!waits.empty() && std::all_of(waits.begin(), waits.end(), [](const Entry& e) { return e.state & 8; }));
+  CHECK(bob.sendMessage(*contact(bob, anna), date, 4, "Hello, we have never met", bob.ack, bob.wait) != MSG_SEND_FAILED);
+  w.pass(30000);
+  CHECK(times(anna, "Hello, we have never met") == 1);
+  for (const Entry& e : queue(hers)) hers.ask(string{11, 1} + number(e.id));
+  waits = queue(his);
+  CHECK(!waits.empty() && std::all_of(waits.begin(), waits.end(), [](const Entry& e) { return e.state == 4; }));
+  for (const Entry& e : waits) his.ask(string{11, 1} + number(e.id));
+  CHECK(queue(his).empty());
 
   // Somebody makes up packets that look as if they were from Bob, to fill up the board
   off(anna, two);
