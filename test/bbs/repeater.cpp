@@ -18,6 +18,7 @@ TestClock rtc_clock;
 SensorManager sensors;
 InternalFiles InternalFS;
 Stream Serial;
+void LocationProvider::sendSentence(const char*) { }   // no GPS here, but Linux can't link without it
 
 static int failed = 0;
 #define check(is, ...) do { if (!(is)) { failed++; printf("line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
