@@ -122,9 +122,9 @@ void setup() {
   ethernet_start_task();
 #endif
 
-  // send out initial zero hop Advertisement to the mesh
+  // send out initial zero hop Advertisement to the mesh, as soon as the clock is right
 #if ENABLE_ADVERT_ON_BOOT == 1
-  the_mesh.sendSelfAdvertisement(16000, false);
+  the_mesh.announceAfterBoot(16000);
 #endif
 
   board.onBootComplete();

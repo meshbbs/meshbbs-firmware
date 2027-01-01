@@ -25,6 +25,7 @@
 #endif
 
 #include <helpers/AdvertDataHelpers.h>
+#include <helpers/AdvertHold.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/ClientACL.h>
 #include <helpers/ReplyEchoGuard.h>
@@ -84,6 +85,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FILESYSTEM* _fs;
   MonotonicMillis uptime;
   unsigned long next_local_advert, next_flood_advert;
+  AdvertHold advert_hold;
+  uint32_t asked_advert_delay = 0;
   bool _logging;
   NodePrefs _prefs;
   ClientACL  acl;
@@ -216,6 +219,7 @@ public:
   void applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) override;
   bool formatFileSystem() override;
   void sendSelfAdvertisement(int delay_millis, bool flood) override;
+  void announceAfterBoot(uint32_t delay_millis) { advert_hold.announce(delay_millis); }
   void updateAdvertTimer() override;
   void updateFloodAdvertTimer() override;
 

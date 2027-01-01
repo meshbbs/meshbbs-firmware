@@ -1122,6 +1122,8 @@ void MyMesh::begin(FILESYSTEM *fs) {
 
   updateAdvertTimer();
   updateFloodAdvertTimer();
+  uptime.update();   // the radio and the sensors took a while
+  advert_hold.begin(DateTime(__DATE__, __TIME__).unixtime() - 24 * 60 * 60, uptime.getMillis());   // a day less, for any time zone
 
   board.setAdcMultiplier(_prefs.adc_multiplier);
 
@@ -1165,19 +1167,12 @@ bool MyMesh::formatFileSystem() {
 }
 
 void MyMesh::sendSelfAdvertisement(int delay_millis, bool flood) {
-  mesh::Packet *pkt = createSelfAdvert();
-  if (pkt) {
-    if (flood) {
-      sendFloodScoped(default_scope, pkt, delay_millis, _prefs.path_hash_mode + 1);
-    } else {
-      sendZeroHop(pkt, delay_millis);
-    }
-  } else {
-    MESH_DEBUG_PRINTLN("ERROR: unable to create advertisement packet!");
-  }
+  asked_advert_delay = delay_millis;
+  advert_hold.ask(flood ? AdvertHold::FLOOD : AdvertHold::LOCAL);   // the next loop() sends it
 }
 
 void MyMesh::updateAdvertTimer() {
+  advert_hold.restarted(AdvertHold::LOCAL);
   if (_prefs.advert_interval > 0) { // schedule local advert timer
     next_local_advert = futureMillis(((uint32_t)_prefs.advert_interval) * 2 * 60 * 1000);
   } else {
@@ -1186,6 +1181,7 @@ void MyMesh::updateAdvertTimer() {
 }
 
 void MyMesh::updateFloodAdvertTimer() {
+  advert_hold.restarted(AdvertHold::FLOOD);
   if (_prefs.flood_advert_interval > 0) { // schedule flood advert timer
     next_flood_advert = futureMillis(((uint32_t)_prefs.flood_advert_interval) * 60 * 60 * 1000);
   } else {
@@ -1435,18 +1431,31 @@ void MyMesh::loop() {
 
   mesh::Mesh::loop();
 
-  if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
-    mesh::Packet *pkt = createSelfAdvert();
-    uint32_t delay_millis = 0;
-    if (pkt) sendFloodScoped(default_scope, pkt, delay_millis, _prefs.path_hash_mode + 1);
-
-    updateFloodAdvertTimer(); // schedule next flood advert
-    updateAdvertTimer();      // also schedule local advert (so they don't overlap)
-  } else if (next_local_advert && millisHasNowPassed(next_local_advert)) {
-    mesh::Packet *pkt = createSelfAdvert();
-    if (pkt) sendZeroHop(pkt);
-
-    updateAdvertTimer(); // schedule next local advert
+  uint32_t curr = getRTCClock()->getCurrentTime();
+  bool local_due = next_local_advert && millisHasNowPassed(next_local_advert);
+  bool flood_due = next_flood_advert && millisHasNowPassed(next_flood_advert);
+  AdvertHold::Kind advert = advert_hold.next(curr, uptime.getMillis(), local_due, flood_due);
+  mesh::Packet *pkt = advert == AdvertHold::NOTHING ? NULL : createSelfAdvert();
+  uint32_t in_advert = curr;
+  if (pkt) memcpy(&in_advert, &pkt->payload[PUB_KEY_SIZE], 4);
+  if (in_advert != curr) {   // the clock was read again for that, and only the first time was checked
+    releasePacket(pkt);
+    pkt = NULL;
+  }
+  if (pkt) {   // otherwise again in the next loop
+    bool asked = advert_hold.isAsked();
+    // If somebody just set the clock, the answer to that goes first
+    uint32_t delay_millis = asked ? asked_advert_delay : advert == AdvertHold::LOCAL ? 1500 : 0;
+    if (advert == AdvertHold::FLOOD) {
+      sendFloodScoped(default_scope, pkt, delay_millis, _prefs.path_hash_mode + 1);
+    } else {
+      sendZeroHop(pkt, delay_millis);
+    }
+    advert_hold.sent(in_advert, uptime.getMillis());
+    if (!asked) {
+      if (advert == AdvertHold::FLOOD) updateFloodAdvertTimer(); // schedule next flood advert
+      updateAdvertTimer();      // schedule next local advert (also after a flood, so they don't overlap)
+    }
   }
 
   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
@@ -1461,7 +1470,6 @@ void MyMesh::loop() {
     MESH_DEBUG_PRINTLN("Radio params restored");
   }
 
-  uint32_t curr = getRTCClock()->getCurrentTime();
   if (curr >= last_read_time + SENSOR_READ_INTERVAL_SECS) {
     telemetry.reset();
     telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
@@ -1519,5 +1527,5 @@ bool MyMesh::hasPendingWork() const {
 #if defined(WITH_BRIDGE)
   if (bridge.isRunning()) return true;  // bridge needs WiFi radio, can't sleep
 #endif
-  return _mgr->getOutboundTotal() > 0;
+  return _mgr->getOutboundTotal() > 0 || advert_hold.isAsked();
 }
