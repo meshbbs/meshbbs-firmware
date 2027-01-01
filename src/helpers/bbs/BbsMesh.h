@@ -10,6 +10,7 @@
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/ReplyEchoGuard.h>
 #include "BbsRandom.h"
+#include "BbsTime.h"
 #include "SharedRadio.h"
 #include "../../../examples/simple_repeater/RateLimiter.h"
 #include <helpers/TransportKeyStore.h>
@@ -1253,7 +1254,7 @@ public:
       _rest = 0;   // it may have something for them
     }
     uint32_t ms = _ms_now();
-    _ms += ms - _last_ms;
+    _ms += bbs_passed(_last_ms, ms);
     _last_ms = ms;
     if (_log_wanted >= 0) {
       bbs_set_log(_log_wanted);

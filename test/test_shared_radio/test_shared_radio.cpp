@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include "Dispatcher.cpp"
 #include "helpers/StaticPoolPacketManager.cpp"
+#include <helpers/bbs/BbsTime.h>
 #include <helpers/bbs/SharedRadio.h>
 #include <string>
 #include <vector>
@@ -111,14 +112,15 @@ TEST(SharedRadio, TheyTakeTurnsAndHearEachOther) {
   EXPECT_TRUE(w.host.ok() && w.guest.ok());
 }
 
-TEST(SharedRadio, ARepeaterDoesNotHearItsGuest) {
+// What a repeater passes on, its guest has heard before. And a repeater would only repeat its guest
+TEST(SharedRadio, ARepeaterAndItsGuestDoNotHearEachOther) {
   World w(false);
   w.guest.say("hello");
   w.host.say("advert");
   w.pass(1000);
   EXPECT_EQ(w.chip.air.size(), 2u);
   EXPECT_TRUE(w.host.heard.empty());
-  EXPECT_EQ(w.guest.heard, (Texts{"advert"}));
+  EXPECT_TRUE(w.guest.heard.empty());
 }
 
 TEST(SharedRadio, SwitchedOffItIsAsIfNobodyWereThere) {
@@ -200,6 +202,28 @@ TEST(SharedRadio, AnyOrder) {
   EXPECT_EQ(w.host.heard.size(), size_t(came + guest));
   EXPECT_EQ(w.guest.heard.size(), size_t(came + host));
   EXPECT_EQ(w.chip.mistakes, 0);
+}
+
+// On the nRF52 the milliseconds start again earlier. The board's dates must not jump ahead by 28 hours
+TEST(BbsTime, WhenTheMillisecondsStartAgain) {
+  const uint32_t NRF52 = (uint32_t)((((uint64_t)1 << 32) * 1000) / 1024);
+  EXPECT_EQ(NRF52, 4194304000u);
+  for (uint32_t end : {0u, NRF52}) {
+    EXPECT_EQ(bbs_passed(1000, 1000, end), 0u);
+    EXPECT_EQ(bbs_passed(0, 5000, end), 5000u);
+    EXPECT_EQ(bbs_passed(end - 1, 0, end), 1u);
+    EXPECT_EQ(bbs_passed(end - 300, 200, end), 500u);
+  }
+  // 200 days, looking at the clock every now and then
+  uint64_t real = 0, ours = 0;
+  uint32_t last = 0;
+  while (real < 200ull * 86400 * 1000) {
+    real += 100 + real % 7000;
+    uint32_t now = real % NRF52;
+    ours += bbs_passed(last, now, NRF52);
+    last = now;
+  }
+  EXPECT_EQ(ours, real);
 }
 
 int main(int argc, char** argv) {
