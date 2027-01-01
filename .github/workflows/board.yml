@@ -50,6 +50,7 @@ jobs:
           path: ~/.platformio
           key: platformio-board-${{ hashFiles('platformio.ini', 'variants/meshbbs/platformio.ini') }}
           restore-keys: platformio-board-
+      - run: pio test -e native
       # MeshCore's own version of the same firmware must keep building too
       - run: pio run -e Xiao_nrf52_repeater
       - run: variants/meshbbs/build.sh .board/board

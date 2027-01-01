@@ -111,6 +111,7 @@ struct Parts {
 // A person with MeshCore's companion firmware and the app
 struct Person : Parts, BaseChatMesh {
   std::vector<string> got, cli;
+  string exactly;   // the last message of the board, as the app shows it
   const Person* friends[2] = {};   // whose names the app knows
   uint32_t written = 0;            // the date on the last post
   int login = -1, receipts = 0, signs = 0;   // how often the board spoke for itself
@@ -122,18 +123,28 @@ struct Person : Parts, BaseChatMesh {
     mesh::Mesh::begin();
   }
   void onDiscoveredContact(ContactInfo&, bool, uint8_t, const uint8_t*) override { }
-  // The companion's radio knows the receipts of its last eight messages (EXPECTED_ACK_TABLE_SIZE)
-  uint32_t expected[8] = {};
+  // The companion's radio knows the receipts of its last eight messages (EXPECTED_ACK_TABLE_SIZE),
+  // and who they are from: if one comes by flood, MeshCore tells that person the way
+  struct Sent { uint32_t ack; uint8_t to[PUB_KEY_SIZE]; } expected[8] = {};
+  uint8_t wrote_to[PUB_KEY_SIZE] = {};
+  int sendMessage(const ContactInfo& to, uint32_t when, uint8_t attempt, const char* text, uint32_t& receipt, uint32_t& timeout) {
+    memcpy(wrote_to, to.id.pub_key, PUB_KEY_SIZE);
+    return BaseChatMesh::sendMessage(to, when, attempt, text, receipt, timeout);
+  }
   int next_expected = 0;
-  void expect() { expected[next_expected++ % 8] = ack; }
+  void expect() {
+    Sent& s = expected[next_expected++ % 8];
+    s.ack = ack;
+    memcpy(s.to, wrote_to, PUB_KEY_SIZE);
+  }
   ContactInfo* processAck(const uint8_t* a) override {
-    for (uint32_t& e : expected) {
-      if (e && memcmp(a, &e, 4) == 0) { e = 0; receipts++; return room(); }
+    for (Sent& e : expected) {
+      if (e.ack && memcmp(a, &e.ack, 4) == 0) { e.ack = 0; receipts++; return lookupContactByPubKey(e.to, PUB_KEY_SIZE); }
     }
     if (!ack || memcmp(a, &ack, 4) != 0) return nullptr;
     ack = 0;
     receipts++;
-    return room();
+    return lookupContactByPubKey(wrote_to, PUB_KEY_SIZE);
   }
   void onContactPathUpdated(const ContactInfo&) override { }
   // As our app does: the same time and text is the same message, whichever try it was
@@ -151,6 +162,7 @@ struct Person : Parts, BaseChatMesh {
   void onSignedMessageRecv(const ContactInfo& from, mesh::Packet*, uint32_t when, const uint8_t* who, const char* t) override {
     if (memcmp(who, from.id.pub_key, 4) == 0) {   // the board itself
       bool own = strncmp(t, "» ", 3) == 0;
+      exactly = t;
       signs += own;
       return got.push_back(own ? t + 3 : t);
     }
@@ -1262,6 +1274,34 @@ static void aMailbox() {
   CHECK(mast.mistakes == 0);
 }
 
+// What the board keeps for somebody or from them, as their app gets it
+struct Entry { uint32_t id; int from, to, state; uint32_t receipt; };
+static string number(uint32_t v) {
+  string q;
+  do q += (char)((v & 0x7F) | (v > 0x7F ? 0x80 : 0)); while (v >>= 7);
+  return q;
+}
+static std::vector<Entry> queue(Phone& phone) {
+  std::vector<Entry> all;
+  for (uint32_t to = 0;;) {
+    string a = phone.ask(string{2, (char)200, 0} + number(to));
+    CHECK(a[0] == 2);
+    uint32_t id = 0;
+    for (size_t at = 2; at < a.size();) {
+      uint32_t step = Phone::var(a, at);
+      if (!step) break;
+      Entry e = {id = id ? id - step : step, (uint8_t)a[at], (uint8_t)a[at + 1], (uint8_t)a[at + 2], 0};
+      at += 3;
+      Phone::var(a, at);
+      memcpy(&e.receipt, a.data() + at + 1, 4);
+      at += 5;
+      all.push_back(e);
+    }
+    if (a[0] != 2 || a[1] == 0 || id < 2) return all;
+    to = id - 1;
+  }
+}
+
 // Private messages go from radio to radio, and nobody uses the board on purpose. It only
 // keeps what it overheard, until the other one has it
 static void letters(bool neighbours) {
@@ -1374,32 +1414,6 @@ static void letters(bool neighbours) {
 
   // Now with our app, which says what it has
   Phone hers{w, anna, two, mast}, his{w, bob, one, mast};
-  struct Entry { uint32_t id; int from, to, state; uint32_t receipt; };
-  auto number = [](uint32_t v) {
-    string q;
-    do q += (char)((v & 0x7F) | (v > 0x7F ? 0x80 : 0)); while (v >>= 7);
-    return q;
-  };
-  auto queue = [&](Phone& phone) {
-    std::vector<Entry> all;
-    for (uint32_t to = 0;;) {
-      string a = phone.ask(string{2, (char)200, 0} + number(to));
-      CHECK(a[0] == 2);
-      uint32_t id = 0;
-      for (size_t at = 2; at < a.size();) {
-        uint32_t step = Phone::var(a, at);
-        if (!step) break;
-        Entry e = {id = id ? id - step : step, (uint8_t)a[at], (uint8_t)a[at + 1], (uint8_t)a[at + 2], 0};
-        at += 3;
-        Phone::var(a, at);
-        memcpy(&e.receipt, a.data() + at + 1, 4);
-        at += 5;
-        all.push_back(e);
-      }
-      if (a[0] != 2 || a[1] == 0 || id < 2) return all;
-      to = id - 1;
-    }
-  };
   CHECK(has(hers.ask({1, 0, 1}), "Lobby") && has(his.ask({1, 0, 1}), "Lobby"));
   CHECK(!has(hers.ask({1, 0, 1}), "Queue"));
   // Her radio has it, but not her app yet
@@ -1879,6 +1893,78 @@ static void sameFirstByte() {
   CHECK(n.mast.sent == before);
 }
 
+// Anna has the usual app, and her radio doesn't know Bob: it can't open what he writes, and says
+// nothing. So the board tells her once how to add him
+static void aStranger() {
+  Neighbourhood n;
+  Chip &one = n.chip(), &two = n.chip();
+  inReach(n.mast, one);
+  inReach(n.mast, two);
+  Person &bob = n.person(1, one), &anna = n.person(2, two);
+  n.join(bob, "Bob");
+  n.join(anna, "Anna");
+  Phone his{n.w, bob, one, n.mast};
+  CHECK(has(his.ask({1, 0, 1}), "Lobby"));
+  n.w.pass(3 * 3600000);
+  anna.got.clear();
+  int confirmed = bob.receipts;
+  string text, numbers;
+  uint32_t date, times_sent[2] = {};
+  auto send = [&](int attempt) {
+    times_sent[attempt > 0] = n.w.now();
+    n.contact(bob, anna)->out_path_len = OUT_PATH_UNKNOWN;
+    CHECK(bob.sendMessage(*n.contact(bob, anna), date, attempt, text.c_str(), bob.ack, bob.wait) != MSG_SEND_FAILED);
+    numbers += string((const char*)&bob.ack, 4);
+    bob.expect();
+    bob.ack = 0;
+    n.w.pass(6000);
+  };
+  // Nothing confirms it, and his app says that it is real
+  auto write = [&](const char* what) {
+    text = what;
+    numbers.clear();
+    date = bob.rtc.getCurrentTimeUnique();
+    for (int i = 0; i < 4; i++) send(i);
+    n.w.pass(20000);
+    CHECK(bob.receipts == confirmed && n.times(anna, text) == 0);
+    uint32_t now = n.w.now();
+    string a = his.ask(string{10, (char)200, 1, (char)(now - times_sent[0]), 0, (char)(now - times_sent[1]), 0, 4, (char)(4 + (5 + text.size() + 15) / 16 * 16), 4} + numbers);
+    CHECK(a[0] == 10 && a[1] == 0);
+  };
+  write("Hello, we have never met");
+  CHECK(anna.got.empty());
+  n.w.pass(5 * 3600000);
+  string key, link = "meshcore://contact/add?name=Bob&public_key=";
+  for (int i = 0; i < 32; i++) { char hex[3]; snprintf(hex, 3, "%02x", bob.self_id.pub_key[i]); key += hex; }
+  if (getenv("SHOW")) for (const string& s : anna.got) std::cout << "    " << s << "\n";
+  CHECK(anna.got.size() == 2 && has(anna.got[0], "Bob wants to write to you") && anna.got[1] == link + key + "&type=1");
+  // She has to copy it, so there is nothing else in it
+  CHECK(!anna.got.empty() && anna.exactly == anna.got.back());
+  // She adds him. Her radio ignores what it heard already, so it takes a new try from his app
+  n.contact(anna, bob);
+  send(4);
+  n.w.pass(20000);
+  CHECK(n.times(anna, text) == 1 && bob.receipts == confirmed + 1);
+  // The receipt came by flood, where only his radio can read it. So his app says what it's for
+  std::vector<Entry> waits = queue(his);
+  CHECK(!waits.empty());
+  for (const Entry& e : waits) {
+    CHECK(memcmp(&e.receipt, numbers.data(), 4) == 0 && e.state == 2);
+    his.ask(string{11, 1} + number(e.id));
+  }
+  // That was all
+  int before = n.mast.sent;
+  n.w.pass(12 * 3600000);
+  CHECK(n.mast.sent == before);
+  // She knows how it works, so she doesn't hear it again, also if she deletes him
+  CHECK(anna.removeContact(*n.contact(anna, bob)));
+  confirmed = bob.receipts;
+  write("Why did you delete me?");
+  before = n.mast.sent;
+  n.w.pass(12 * 3600000);
+  CHECK(n.mast.sent > before + 8 && anna.got.size() == 3 && n.mast.mistakes == 0);
+}
+
 int main(int argc, char** argv) {
   string what = argc > 1 ? argv[1] : "";
   if (what == "handheld") inAHandheld(false);
@@ -1893,6 +1979,7 @@ int main(int argc, char** argv) {
   else if (what == "ways") ways(false);
   else if (what == "regions") ways(true);
   else if (what == "samebyte") sameFirstByte();
+  else if (what == "stranger") aStranger();
 #ifdef BBS_FILES
   else if (what == "menu") fromTheMenu();
 #endif

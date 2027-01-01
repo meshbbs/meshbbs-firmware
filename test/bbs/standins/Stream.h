@@ -7,6 +7,7 @@
 #include <string.h>
 #include <map>
 #include <string>
+#include <type_traits>
 
 struct Stream {
   virtual ~Stream() { }
@@ -17,11 +18,21 @@ struct Stream {
   virtual int peek() { return -1; }
   virtual void flush() { }
   void printf(const char*, ...) { }
+  size_t text(const std::string& s) { return write((const uint8_t*)s.data(), s.size()); }
   virtual size_t readBytes(uint8_t*, size_t) { return 0; }
-  template <class T> void print(T) { }
-  template <class T> void println(T) { }
-  void println() { }
+  size_t print(const char* s) { return text(s); }
+  size_t print(char c) { return text(std::string(1, c)); }
+  template <class T> size_t print(T n, int how = -1) {
+    char s[40];
+    if (std::is_floating_point<T>::value) snprintf(s, sizeof(s), "%.*f", how < 0 ? 2 : how, (double)n);
+    else snprintf(s, sizeof(s), how == 16 ? "%llX" : "%lld", (long long)n);
+    return text(s);
+  }
+  template <class... T> size_t println(T... n) { return print(n...) + text("\r\n"); }
+  size_t println() { return text("\r\n"); }
 };
+
+inline size_t flash_left = 1 << 30;   // so many bytes until it is full
 
 struct File : Stream {
   std::string* data = nullptr;
@@ -31,6 +42,8 @@ struct File : Stream {
   explicit operator bool() const { return data; }
   using Stream::read;
   size_t write(const uint8_t* b, size_t n) override {
+    n = std::min(n, flash_left);
+    flash_left -= n;
     if (at + n > data->size()) data->resize(at + n);
     memcpy(&(*data)[at], b, n);
     at += n;
@@ -60,12 +73,14 @@ struct Files {
   std::map<std::string, std::string> all, safe;
   std::map<std::string, int> saves;
   void powerCut() { for (auto& [name, data] : all) data = safe[name]; }
-  int writes = 0;
+  int writes = 0, renames = 0;
+  bool no_rename = false;
   bool exists(const char* name) { return all.count(name); }
   bool remove(const char* name) { safe.erase(name); return all.erase(name); }
   bool mkdir(const char*) { return true; }
   bool rename(const char* from, const char* to) {
-    if (!exists(from)) return false;
+    if (!exists(from) || no_rename) return false;
+    renames++;
     all[to] = all[from];
     safe[to] = safe[from];
     return remove(from);
