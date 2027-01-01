@@ -74,6 +74,9 @@
 #define LAZY_CONTACTS_WRITE_DELAY    5000
 
 void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
+#ifdef HOURS_KEPT
+  hours.heardDirectly(id.pub_key[0]);
+#endif
 #if MAX_NEIGHBOURS // check if neighbours enabled
   // find existing neighbour, else use least recently updated
   uint32_t oldest_timestamp = 0xFFFFFFFF;
@@ -289,11 +292,91 @@ bool MyMesh::telemHasChanged(ClientInfo* c) {
   return changed;
 }
 
-int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t *payload, size_t payload_len) {
+#ifdef HOURS_KEPT
+/* What an app from meshbbs.org asks an admin's repeater, see variants/meshbbs/HOURS.md */
+#define REQ_TYPE_MESHBBS       0x42
+#define MESHBBS_HOURS          32
+#define MESHBBS_FORGET         33
+#define MESHBBS_PROVE          34
+#define MESHBBS_CODE_SIZE      16
+
+#ifdef WITH_BBS
+extern "C" uint32_t bbs_posted();
+#endif
+
+HourStats::Totals MyMesh::totalsForHours() {
+  auto tables = (SimpleMeshTables *)getTables();
+  HourStats::Totals t;
+  t.sent_ms = getTotalAirTime();
+  t.heard_ms = getReceiveAirTime();
+  t.recv_flood = getNumRecvFlood();
+  t.recv_direct = getNumRecvDirect();
+  t.sent_flood = getNumSentFlood();
+  t.sent_direct = getNumSentDirect();
+  t.errors = radio_driver.getPacketsRecvErrors();
+  t.duplicates = tables->getNumFloodDups() + tables->getNumDirectDups();
+  if (guest) {
+    t.sent_ms += guest->getTotalAirTime();
+    t.sent_flood += guest->getNumSentFlood();
+    t.sent_direct += guest->getNumSentDirect();
+  }
+  t.posts = 0;
+#ifdef WITH_BBS
+  t.posts = bbs_posted();
+#endif
+  return t;
+}
+
+void MyMesh::countHours(uint32_t clock) {
+  float temp = board.getMCUTemperature();
+  hours.tick(clock, advert_hold.isRight(clock), uptime.getMillis(), totalsForHours(), board.getBattMilliVolts(),
+             isnan(temp) ? HourStats::NO_TEMP : (int)lroundf(temp), _radio->getNoiseFloor());
+}
+
+void MyMesh::saveHours() {
+  countHours(getRTCClock()->getCurrentTime());   // what came just now too
+  hours.save(uptime.getMillis());
+}
+
+/* returns the length of the answer in reply_data, after the 4 bytes of the tag. Only for admins */
+int MyMesh::handleMeshBBSRequest(const uint8_t* payload, size_t payload_len, bool is_flood) {
+  uint8_t* reply = &reply_data[4];
+  const uint8_t* arg = &payload[1];
+  if (payload[0] == MESHBBS_HOURS && payload_len >= 3) {
+    size_t most = 4 + (is_flood ? 2 : 4) * sizeof(HourStats::Record);   // the path has to fit in too
+    return hours.get(arg[0] | arg[1] << 8, reply, most);
+  }
+  if (payload[0] == MESHBBS_FORGET && payload_len >= 3) {
+    uint16_t left = hours.forget(arg[0] | arg[1] << 8);
+    reply[0] = MESHBBS_FORGET;
+    memcpy(&reply[1], &left, 2);
+    return 3;
+  }
+  if (payload[0] == MESHBBS_PROVE && payload_len >= 1 + MESHBBS_CODE_SIZE) {
+    // What others can choose comes last, so nobody can have an advert or anything else signed. Those
+    // begin with the public key
+    uint8_t message[16 + PUB_KEY_SIZE + MESHBBS_CODE_SIZE] = "MeshBBS owner 1";
+    memcpy(&message[16], self_id.pub_key, PUB_KEY_SIZE);
+    memcpy(&message[16 + PUB_KEY_SIZE], arg, MESHBBS_CODE_SIZE);
+    reply[0] = MESHBBS_PROVE;
+    self_id.sign(&reply[1], message, sizeof(message));
+    return 1 + SIGNATURE_SIZE;
+  }
+  return 0;
+}
+#endif
+
+int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t *payload, size_t payload_len, bool is_flood) {
   // uint32_t now = getRTCClock()->getCurrentTimeUnique();
   // memcpy(reply_data, &now, 4);   // response packets always prefixed with timestamp
   memcpy(reply_data, &sender_timestamp, 4); // reflect sender_timestamp back in response packet (kind of like a 'tag')
 
+#ifdef HOURS_KEPT
+  if (payload[0] == REQ_TYPE_MESHBBS && payload_len > 1 && sender->isAdmin()) {
+    int len = handleMeshBBSRequest(&payload[1], payload_len - 1, is_flood);
+    return len > 0 ? 4 + len : 0;
+  }
+#endif
   if (payload[0] == REQ_TYPE_GET_STATUS) {  // guests can also access this now
     RepeaterStats stats;
     stats.batt_milli_volts = board.getBattMilliVolts();
@@ -604,7 +687,27 @@ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 #endif
 }
 
+#ifdef HOURS_KEPT
+static uint32_t hashOf(const mesh::Packet* pkt) {
+  uint8_t hash[MAX_HASH_SIZE];
+  pkt->calculatePacketHash(hash);
+  uint32_t n;
+  memcpy(&n, hash, 4);
+  return n;
+}
+
+void MyMesh::guestSent(const mesh::Packet* pkt) { hours.sent(hashOf(pkt)); }
+#endif
+
 void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
+#ifdef HOURS_KEPT
+  uint8_t type = pkt->getPayloadType();
+  hours.received(hashOf(pkt), type == PAYLOAD_TYPE_ADVERT ? HourStats::ADVERT : type == PAYLOAD_TYPE_GRP_TXT ? HourStats::CHANNEL
+                            : type == PAYLOAD_TYPE_TXT_MSG ? HourStats::DIRECT : HourStats::OTHER);
+  if (pkt->isRouteFlood() && pkt->getPathHashCount() > 0) {   // the last one in the path sent it
+    hours.heardDirectly(pkt->path[(pkt->getPathHashCount() - 1) * pkt->getPathHashSize()]);
+  }
+#endif
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 1) {
     bridge.sendPacket(pkt);
@@ -631,6 +734,9 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
 }
 
 void MyMesh::logTx(mesh::Packet *pkt, int len) {
+#ifdef HOURS_KEPT
+  hours.sent(hashOf(pkt));
+#endif
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 0) {
     bridge.sendPacket(pkt);
@@ -779,6 +885,17 @@ void MyMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, uint32
                           const uint8_t *app_data, size_t app_data_len) {
   mesh::Mesh::onAdvertRecv(packet, id, timestamp, app_data, app_data_len); // chain to super impl
 
+#ifdef HOURS_KEPT
+  // Whoever is shared as a contact might be away for weeks
+  AdvertDataParser who(app_data, app_data_len);
+  if (!isShare(packet) && who.isValid() && (who.getType() == ADV_TYPE_REPEATER || who.getType() == ADV_TYPE_CHAT)) {
+    uint32_t key;
+    memcpy(&key, id.pub_key, 4);
+    bool is_repeater = who.getType() == ADV_TYPE_REPEATER;
+    hours.heardAdvert(key, is_repeater ? HourStats::REPEATER : HourStats::CLIENT, uptime.getMillis());
+  }
+#endif
+
   // if this a zero hop advert (and not via 'Share'), add it to neighbours
   if (packet->getPathHashCount() == 0 && !isShare(packet)) {
     AdvertDataParser parser(app_data, app_data_len);
@@ -802,7 +919,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     memcpy(&timestamp, data, 4);
 
     if (timestamp > client->last_req_timestamp) { // prevent replay attacks
-      int reply_len = handleRequest(client, timestamp, &data[4], len - 4);
+      int reply_len = handleRequest(client, timestamp, &data[4], len - 4, packet->isRouteFlood());
       if (reply_len == 0) return; // invalid command
 
       client->last_req_timestamp = timestamp;
@@ -1127,6 +1244,11 @@ void MyMesh::begin(FILESYSTEM *fs) {
 
   board.setAdcMultiplier(_prefs.adc_multiplier);
 
+#ifdef HOURS_KEPT
+  hour_files = new HourFilesFS(_fs);
+  hours.begin(hour_files);
+#endif
+
 #if ENV_INCLUDE_GPS == 1
   applyGpsPrefs();
 #endif
@@ -1154,6 +1276,14 @@ void MyMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, 
 }
 
 bool MyMesh::formatFileSystem() {
+#ifdef HOURS_KEPT
+  if (!formatFiles()) return false;
+  hours.erased();   // or the next save would bring them back
+  return true;
+}
+
+bool MyMesh::formatFiles() {
+#endif
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   return InternalFS.format();
 #elif defined(RP2040_PLATFORM)
@@ -1320,9 +1450,15 @@ void MyMesh::saveIdentity(const mesh::LocalIdentity &new_id) {
 }
 
 void MyMesh::clearStats() {
+#ifdef HOURS_KEPT
+  HourStats::Totals before = totalsForHours();
+#endif
   radio_driver.resetStats();
   resetStats();
   ((SimpleMeshTables *)getTables())->resetStats();
+#ifdef HOURS_KEPT
+  hours.startFrom(before, totalsForHours());
+#endif
 }
 
 void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
@@ -1420,6 +1556,12 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       strcpy(reply, "OK - Discover sent");
     }
   } else{
+#ifdef HOURS_KEPT
+    // These don't come back
+    for (const char* stops : { "reboot", "clkreboot", "poweroff", "shutdown", "start ota" }) {
+      if (strncmp(command, stops, strlen(stops)) == 0) saveHours();
+    }
+#endif
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
 }
@@ -1435,6 +1577,9 @@ void MyMesh::loop() {
   bool local_due = next_local_advert && millisHasNowPassed(next_local_advert);
   bool flood_due = next_flood_advert && millisHasNowPassed(next_flood_advert);
   AdvertHold::Kind advert = advert_hold.next(curr, uptime.getMillis(), local_due, flood_due);
+#ifdef HOURS_KEPT
+  if (hours.isDue(uptime.getMillis())) countHours(curr);   // after next(), which checks this time
+#endif
   mesh::Packet *pkt = advert == AdvertHold::NOTHING ? NULL : createSelfAdvert();
   uint32_t in_advert = curr;
   if (pkt) memcpy(&in_advert, &pkt->payload[PUB_KEY_SIZE], 4);

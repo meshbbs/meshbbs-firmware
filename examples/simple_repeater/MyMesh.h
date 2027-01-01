@@ -34,6 +34,9 @@
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/StaticPoolPacketManager.h>
 #include <helpers/StatsFormatHelper.h>
+#ifdef HOURS_KEPT
+  #include <helpers/HourFilesFS.h>
+#endif
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/RegionMap.h>
 #ifdef WITH_BBS
@@ -87,6 +90,14 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   unsigned long next_local_advert, next_flood_advert;
   AdvertHold advert_hold;
   uint32_t asked_advert_delay = 0;
+#ifdef HOURS_KEPT
+  HourStats hours;
+  HourFiles* hour_files = nullptr;
+  HourStats::Totals totalsForHours();
+  void countHours(uint32_t clock);
+  bool formatFiles();
+  int handleMeshBBSRequest(const uint8_t* payload, size_t payload_len, bool is_flood);
+#endif
   bool _logging;
   NodePrefs _prefs;
   ClientACL  acl;
@@ -127,7 +138,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint8_t handleAnonRegionsReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
   uint8_t handleAnonOwnerReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
   uint8_t handleAnonClockReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
-  int handleRequest(ClientInfo* sender, uint32_t sender_timestamp, uint8_t* payload, size_t payload_len);
+  int handleRequest(ClientInfo* sender, uint32_t sender_timestamp, uint8_t* payload, size_t payload_len, bool is_flood);
   int handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t req_type, uint8_t *payload, size_t payload_len);
   mesh::Packet* createSelfAdvert();
 
@@ -220,6 +231,12 @@ public:
   bool formatFileSystem() override;
   void sendSelfAdvertisement(int delay_millis, bool flood) override;
   void announceAfterBoot(uint32_t delay_millis) { advert_hold.announce(delay_millis); }
+#ifdef HOURS_KEPT
+  // Another node that sends with this radio, for the statistics
+  mesh::Dispatcher* guest = NULL;
+  void guestSent(const mesh::Packet* pkt);
+  void saveHours();   // before it stops
+#endif
   void updateAdvertTimer() override;
   void updateFloodAdvertTimer() override;
 

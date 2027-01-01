@@ -112,6 +112,10 @@ void setup() {
   the_mesh.begin(fs);
 #ifdef WITH_BBS
   bbs.begin(fs);
+#ifdef HOURS_KEPT
+  the_mesh.guest = &bbs;
+  bbs.on_sent = [](const mesh::Packet* pkt) { the_mesh.guestSent(pkt); };
+#endif
 #endif
 
 #ifdef DISPLAY_CLASS
@@ -196,6 +200,9 @@ void loop() {
       userBtnDownAt = millis();
     } else if ((unsigned long)(millis() - userBtnDownAt) >= USER_BTN_HOLD_OFF_MILLIS) {
       Serial.println("Powering off...");
+#ifdef HOURS_KEPT
+      the_mesh.saveHours();
+#endif
       board.powerOff();  // does not return
     }
   } else {

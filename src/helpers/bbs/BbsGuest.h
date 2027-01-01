@@ -132,6 +132,7 @@ private:
   }
 
 protected:
+  void logTx(mesh::Packet* pkt, int len) override { if (on_sent) on_sent(pkt); }
   void saveWelcome() override { saveText(WELCOME_NAME, welcome); }
   void saveOwnerInfo() override { saveText(OWNER_NAME, owner_info); }
   void savePrefs() override {
@@ -153,6 +154,9 @@ protected:
 public:
   BbsGuest(mesh::MainBoard& board, SharedRadio& radio, mesh::RNG& rng, mesh::RTCClock& rtc, ScopeFor scope_for)
     : BbsMesh(board, radio.guest, *new ArduinoMillis(), rng, rtc, *new StaticPoolPacketManager(12), *new SimpleMeshTables()), _shared(radio), _scope_for(scope_for) { }
+
+  /** \brief  Gets to know everything that the board sends. */
+  void (*on_sent)(const mesh::Packet* pkt) = nullptr;
 
 #ifdef BBS_FILES
   /** \brief  Where the messages go. Comes before begin(). */
